@@ -1,9 +1,10 @@
-use crate::config::schema::{
-    AgentConfig, AppConfig, DeployMode, PackagingStrategy, SettingsConfig,
-};
+use crate::config::schema::{AgentConfig, Config, DeploymentMode, PackagingMode, Settings};
 use std::collections::BTreeMap;
 
-pub fn get_default_config() -> AppConfig {
+pub const DEFAULT_SCHEMA_URL: &str =
+    "https://raw.githubusercontent.com/universal-agent-skill-manager/asm/main/schema/config.schema.json";
+
+pub fn default_config() -> Config {
     let mut agents = BTreeMap::new();
 
     agents.insert(
@@ -13,7 +14,7 @@ pub fn get_default_config() -> AppConfig {
             enabled: true,
             global_dir: "~/.agents/skills".to_string(),
             project_dir: ".agents/skills".to_string(),
-            packaging: PackagingStrategy::Directory,
+            packaging: PackagingMode::Directory,
             target_file: "SKILL.md".to_string(),
         },
     );
@@ -25,7 +26,7 @@ pub fn get_default_config() -> AppConfig {
             enabled: true,
             global_dir: "~/.claude/skills".to_string(),
             project_dir: ".claude/skills".to_string(),
-            packaging: PackagingStrategy::Directory,
+            packaging: PackagingMode::Directory,
             target_file: "SKILL.md".to_string(),
         },
     );
@@ -37,7 +38,7 @@ pub fn get_default_config() -> AppConfig {
             enabled: true,
             global_dir: "~/.cursor/rules".to_string(),
             project_dir: ".cursor/rules".to_string(),
-            packaging: PackagingStrategy::File,
+            packaging: PackagingMode::File,
             target_file: "{skill_name}.mdc".to_string(),
         },
     );
@@ -49,7 +50,7 @@ pub fn get_default_config() -> AppConfig {
             enabled: true,
             global_dir: "~/.gemini/antigravity-cli/skills".to_string(),
             project_dir: ".agent/skills".to_string(),
-            packaging: PackagingStrategy::Directory,
+            packaging: PackagingMode::Directory,
             target_file: "SKILL.md".to_string(),
         },
     );
@@ -57,23 +58,25 @@ pub fn get_default_config() -> AppConfig {
     agents.insert(
         "custom-agent".to_string(),
         AgentConfig {
-            display_name: "Custom Agent (Example)".to_string(),
+            display_name: "Custom Agent".to_string(),
             enabled: false,
             global_dir: "~/.config/custom-agent/skills".to_string(),
             project_dir: ".skills".to_string(),
-            packaging: PackagingStrategy::Directory,
+            packaging: PackagingMode::Directory,
             target_file: "SKILL.md".to_string(),
         },
     );
 
-    AppConfig {
+    Config {
+        schema: Some(DEFAULT_SCHEMA_URL.to_string()),
         version: 1,
-        settings: SettingsConfig {
-            default_deployment_mode: DeployMode::Symlink,
+        settings: Settings {
+            default_deployment_mode: DeploymentMode::Symlink,
             confirm_destructive_actions: true,
             sources_cache_dir: "~/.config/asm/sources".to_string(),
             theme: "default".to_string(),
         },
         agents,
+        profiles: BTreeMap::new(),
     }
 }

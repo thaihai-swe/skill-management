@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "sources": [
+    {
+      "alias": "a",
+      "uri": "https://github.com/thaihai-swe/Agent-Engineering-Skills",
+      "kind": "remote_git",
+      "scope": "project",
+      "enabled": true,
+      "local_path": "/Users/thaihai-swe/.config/asm/sources/a",
+      "last_synced": "2026-12-06T06:38:47.230382Z"
+    }
+  ]
+}

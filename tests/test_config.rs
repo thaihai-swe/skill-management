@@ -1,57 +1,65 @@
-use asm::config::defaults::get_default_config;
-use asm::config::loader::expand_path;
-use asm::config::schema::{AgentConfig, AppConfig, PackagingStrategy};
+use asm::config::{load_or_init, save, AgentConfig, PackagingMode, Scope};
+use asm::paths::AppPaths;
+use tempfile::TempDir;
 
 #[test]
-fn test_default_config_schema() {
-    let config = get_default_config();
-    assert_eq!(config.version, 1);
-    assert!(config.agents.contains_key("universal-agent"));
-    assert!(config.agents.contains_key("claude-code"));
-    assert!(config.agents.contains_key("cursor"));
-    assert!(config.agents.contains_key("gemini-cli"));
+fn first_run_creates_default_config_with_all_agents() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::with_roots(
+        tmp.path().join("cfg"),
+        tmp.path().join("cache"),
+        tmp.path().join("project"),
+    );
 
-    let universal = config.agents.get("universal-agent").unwrap();
-    assert_eq!(universal.display_name, "Universal Agent (OpenAI Standard)");
-    assert_eq!(universal.project_dir, ".agents/skills");
-    assert_eq!(universal.global_dir, "~/.agents/skills");
-    assert_eq!(universal.packaging, PackagingStrategy::Directory);
-    assert!(universal.enabled);
-
-    let cursor = config.agents.get("cursor").unwrap();
-    assert_eq!(cursor.packaging, PackagingStrategy::File);
-    assert_eq!(cursor.target_file, "{skill_name}.mdc");
-
-    let claude = config.agents.get("claude-code").unwrap();
-    assert_eq!(claude.packaging, PackagingStrategy::Directory);
+    let cfg = load_or_init(&paths).unwrap();
+    assert!(paths.config_file().exists());
+    assert_eq!(cfg.version, 1);
+    assert!(cfg.agents.contains_key("universal-agent"));
+    assert!(cfg.agents.contains_key("claude-code"));
+    assert!(cfg.agents.contains_key("cursor"));
+    assert!(cfg.agents.contains_key("gemini-cli"));
+    assert!(cfg.agents.contains_key("custom-agent"));
+    assert!(!cfg.agents["custom-agent"].enabled);
 }
 
 #[test]
-fn test_config_json_roundtrip() {
-    let mut config = get_default_config();
-    config.agents.insert(
-        "my-agent".to_string(),
+fn custom_agent_and_packaging_paths_resolve_correctly() {
+    let tmp = TempDir::new().unwrap();
+    let project_root = tmp.path().join("my-app");
+    let paths = AppPaths::with_roots(
+        tmp.path().join("cfg"),
+        tmp.path().join("cache"),
+        project_root.clone(),
+    );
+
+    let mut cfg = load_or_init(&paths).unwrap();
+    cfg.agents.insert(
+        "aider".to_string(),
         AgentConfig {
-            display_name: "My Custom Agent".to_string(),
+            display_name: "Aider".to_string(),
             enabled: true,
-            global_dir: "~/.my-agent/skills".to_string(),
-            project_dir: ".my-agent/skills".to_string(),
-            packaging: PackagingStrategy::Directory,
-            target_file: "SKILL.md".to_string(),
+            global_dir: "~/.aider/skills".to_string(),
+            project_dir: ".aider/conventions".to_string(),
+            packaging: PackagingMode::File,
+            target_file: "{skill_name}.md".to_string(),
         },
     );
+    save(&paths, &cfg).unwrap();
 
-    let json = serde_json::to_string_pretty(&config).unwrap();
-    let loaded: AppConfig = serde_json::from_str(&json).unwrap();
-    assert!(loaded.agents.contains_key("my-agent"));
+    let reloaded = load_or_init(&paths).unwrap();
+    let aider = &reloaded.agents["aider"];
     assert_eq!(
-        loaded.agents.get("my-agent").unwrap().display_name,
-        "My Custom Agent"
+        aider.skill_target_path(&Scope::Project(project_root.clone()), "git-commit"),
+        project_root.join(".aider/conventions/git-commit.md")
     );
-}
-
-#[test]
-fn test_expand_path() {
-    let expanded = expand_path("~/some/path");
-    assert!(!expanded.to_string_lossy().starts_with("~"));
+    assert_eq!(
+        reloaded.agents["cursor"]
+            .skill_target_path(&Scope::Project(project_root.clone()), "git-commit"),
+        project_root.join(".cursor/rules/git-commit.mdc")
+    );
+    assert_eq!(
+        reloaded.agents["claude-code"]
+            .skill_target_path(&Scope::Project(project_root.clone()), "git-commit"),
+        project_root.join(".claude/skills/git-commit")
+    );
 }

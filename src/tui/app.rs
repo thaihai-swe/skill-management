@@ -1,1178 +1,981 @@
+use crate::config::{load_or_init, resolve_sources_cache_dir, Config, DeploymentMode, Scope};
+use crate::core::{
+    detect_agents, AgentPresence, Catalog, Skill, SourceRegistry, SourceScope, StatusFilter,
+};
+use crate::deploy::{
+    deploy_skills, find_broken_links, heal_broken_links, migrate_skill, remove_skill,
+    summarize_skill_status, toggle_skill, BrokenLinkIssue, ConflictPolicy, DeploymentStore,
+    SkillStatusSummary,
+};
+use crate::paths::AppPaths;
+use crate::tui::modals::state::{
+    ActiveModal, AddSourceField, AddSourceModal, BrowserReturnTarget, ConfirmAction, ConfirmModal,
+    ConflictModal, DeployModal, DeployScopeChoice, DirBrowserModal, MigrateDirection, MigrateModal,
+    PendingDeploymentParams,
+};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::config::loader::expand_path;
-use crate::config::schema::{AppConfig, DeployMode};
-use crate::core::catalog::Catalog;
-use crate::core::scanner::{scan_installed_agent_skills, scan_skills_in_dir};
-use crate::core::skill::Skill;
-use crate::core::source::{SourceRegistry, SourceScope, SourceType};
-use crate::deploy::controller::DeployController;
-use crate::deploy::fs_ops::remove_path;
-use crate::deploy::manifest::{DeployManifest, Scope};
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ActivePane {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPane {
     Sources,
     Skills,
     Preview,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ScopeChoice {
-    Global,
-    CurrentProject,
-}
+impl FocusPane {
+    pub fn next(self) -> Self {
+        match self {
+            FocusPane::Sources => FocusPane::Skills,
+            FocusPane::Skills => FocusPane::Preview,
+            FocusPane::Preview => FocusPane::Sources,
+        }
+    }
 
-#[derive(Debug, Clone)]
-pub struct DeployAgentItem {
-    pub id: String,
-    pub display_name: String,
-    pub selected: bool,
-    pub detected: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct DeployModalState {
-    pub mode: DeployMode,
-    pub scope_choice: ScopeChoice,
-    pub agents: Vec<DeployAgentItem>,
-    pub focused_field: usize, // 0: mode, 1: scope, 2: agents, 3: submit
-    pub selected_agent_idx: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct AddSourceModalState {
-    pub alias: String,
-    pub location: String,
-    pub scope: SourceScope,
-    pub focused_field: usize, // 0: alias, 1: location, 2: scope, 3: submit
-}
-
-impl Default for AddSourceModalState {
-    fn default() -> Self {
-        Self {
-            alias: String::new(),
-            location: String::new(),
-            scope: SourceScope::Global,
-            focused_field: 0,
+    pub fn prev(self) -> Self {
+        match self {
+            FocusPane::Sources => FocusPane::Preview,
+            FocusPane::Skills => FocusPane::Sources,
+            FocusPane::Preview => FocusPane::Skills,
         }
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum ConfirmAction {
-    UndeployProject(Vec<Skill>),
-    UndeployGlobal(Vec<Skill>),
-    UndeployAll(Vec<Skill>),
-    RemoveSource(String),
-}
-
-#[derive(Debug, Clone)]
-pub struct ConfirmModalState {
-    pub title: String,
-    pub message: String,
-    pub action: ConfirmAction,
-}
-
-#[derive(Debug, Clone)]
-pub enum ActiveModal {
-    None,
-    Deploy(DeployModalState),
-    Confirm(ConfirmModalState),
-    Help,
-    AddSource(AddSourceModalState),
-}
-
 pub struct App {
-    pub config: AppConfig,
-    pub source_registry: SourceRegistry,
-    pub manifest: DeployManifest,
+    pub paths: AppPaths,
+    pub config: Config,
+    pub registry: SourceRegistry,
     pub catalog: Catalog,
-    pub current_project_dir: PathBuf,
-
-    pub project_skills: Vec<Skill>,
-    pub global_skills: Vec<Skill>,
-
-    pub active_pane: ActivePane,
-    pub active_modal: ActiveModal,
-
-    pub sources_list: Vec<String>, // "installed:project", "installed:global", "all", followed by alias names
+    pub store: DeploymentStore,
+    pub agents_presence: BTreeMap<String, AgentPresence>,
+    pub broken_links: Vec<BrokenLinkIssue>,
+    pub focus: FocusPane,
     pub selected_source_idx: usize,
-
     pub selected_skill_idx: usize,
-    pub selected_skill_ids: HashSet<String>,
-
-    pub preview_scroll: usize,
-
+    pub checked_skills: HashSet<String>,
+    pub search_active: bool,
     pub search_query: String,
-    pub is_searching: bool,
-
-    pub status_message: Option<(String, usize)>,
+    pub status_filter: StatusFilter,
+    pub preview_scroll: u16,
+    pub status_message: Option<(String, bool)>,
+    pub modal: ActiveModal,
     pub should_quit: bool,
 }
 
 impl App {
-    pub fn new(
-        config: AppConfig,
-        source_registry: SourceRegistry,
-        manifest: DeployManifest,
-        current_project_dir: PathBuf,
-    ) -> Self {
+    pub fn bootstrap(paths: AppPaths) -> Result<Self> {
+        let config = load_or_init(&paths)?;
+        let registry = SourceRegistry::load(&paths)?;
+        let catalog = Catalog::build(&registry)?;
+        let store = DeploymentStore::load(&paths)?;
+        let agents_presence = detect_agents(&config, &paths.project_root);
+        let broken_links = find_broken_links(&config, &store, &catalog, &paths.project_root);
+
         let mut app = Self {
+            paths,
             config,
-            source_registry,
-            manifest,
-            catalog: Catalog::default(),
-            current_project_dir,
-
-            project_skills: Vec::new(),
-            global_skills: Vec::new(),
-
-            active_pane: ActivePane::Skills,
-            active_modal: ActiveModal::None,
-
-            sources_list: vec![
-                "installed:project".to_string(),
-                "installed:global".to_string(),
-                "all".to_string(),
-            ],
+            registry,
+            catalog,
+            store,
+            agents_presence,
+            broken_links,
+            focus: FocusPane::Skills,
             selected_source_idx: 0,
-
             selected_skill_idx: 0,
-            selected_skill_ids: HashSet::new(),
-
-            preview_scroll: 0,
-
+            checked_skills: HashSet::new(),
+            search_active: false,
             search_query: String::new(),
-            is_searching: false,
-
+            status_filter: StatusFilter::All,
+            preview_scroll: 0,
             status_message: None,
+            modal: ActiveModal::None,
             should_quit: false,
         };
 
-        app.reload_sources();
-        app.reload_catalog();
-        app
+        if !app.broken_links.is_empty() {
+            app.set_error(format!(
+                "{} broken symlink(s) detected — press [h] to repair",
+                app.broken_links.len()
+            ));
+        }
+
+        Ok(app)
     }
 
-    pub fn reload_sources(&mut self) {
-        let mut list = vec![
-            "installed:project".to_string(),
-            "installed:global".to_string(),
-            "all".to_string(),
-        ];
-        for source in &self.source_registry.sources {
-            if source.enabled {
-                list.push(format!("source:{}", source.alias));
-            }
-        }
-        self.sources_list = list;
-        if self.selected_source_idx >= self.sources_list.len() {
-            self.selected_source_idx = 0;
-        }
-    }
-
-    pub fn reload_catalog(&mut self) {
-        let cache_dir = expand_path(&self.config.settings.sources_cache_dir);
-        let mut all_skills = Vec::new();
-
-        // Scan all active sources
-        for source in &self.source_registry.sources {
-            if !source.enabled {
-                continue;
-            }
-            let effective_path = self.source_registry.get_effective_path(source, &cache_dir);
-            let skills = scan_skills_in_dir(&source.alias, &effective_path);
-            for s in skills {
-                all_skills.push(s);
-            }
-        }
-
-        self.catalog = Catalog::new(all_skills);
-        self.project_skills = self.scan_project_skills();
-        self.global_skills = self.scan_global_skills();
-
-        if self.selected_skill_idx >= self.filtered_skills().len() && self.selected_skill_idx > 0 {
-            self.selected_skill_idx = self.filtered_skills().len().saturating_sub(1);
-        }
-        self.preview_scroll = 0;
-    }
-
-    fn scan_project_skills(&self) -> Vec<Skill> {
-        let mut skills = Vec::new();
-        let mut seen_names = HashSet::new();
-
-        // 1. Check deployments manifest for Project scope
-        for dep in &self.manifest.deployments {
-            if matches!(&dep.scope, Scope::Project(p) if p == &self.current_project_dir)
-                && (dep.target_path.exists() || dep.target_path.is_symlink())
-            {
-                let name = dep
-                    .target_path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| dep.skill_id.clone());
-                if !seen_names.contains(&name) {
-                    seen_names.insert(name.clone());
-                    let desc = format!("Active deployment for {}", dep.agent_id);
-                    let mut skill = Skill {
-                        id: dep.skill_id.clone(),
-                        name: name.clone(),
-                        source_alias: dep.source_alias.clone(),
-                        path: dep.target_path.clone(),
-                        description: desc,
-                        version: None,
-                        tags: vec!["project-deployed".to_string()],
-                        author: None,
-                        raw_content: String::new(),
-                    };
-                    Self::load_content_if_empty(&mut skill);
-                    skills.push(skill);
-                }
-            }
-        }
-
-        // 2. Scan physical project agent directories for unmanaged skills
-        for agent_cfg in self.config.agents.values() {
-            if !agent_cfg.enabled {
-                continue;
-            }
-            let proj_dir = self.current_project_dir.join(&agent_cfg.project_dir);
-            let standalone = scan_installed_agent_skills(agent_cfg, &proj_dir, "project");
-            for mut s in standalone {
-                if !seen_names.contains(&s.name) {
-                    seen_names.insert(s.name.clone());
-                    Self::load_content_if_empty(&mut s);
-                    skills.push(s);
-                }
-            }
-        }
-
-        skills
-    }
-
-    fn scan_global_skills(&self) -> Vec<Skill> {
-        let mut skills = Vec::new();
-        let mut seen_names = HashSet::new();
-
-        // 1. Check deployments manifest for Global scope
-        for dep in &self.manifest.deployments {
-            if matches!(&dep.scope, Scope::Global)
-                && (dep.target_path.exists() || dep.target_path.is_symlink())
-            {
-                let name = dep
-                    .target_path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| dep.skill_id.clone());
-                if !seen_names.contains(&name) {
-                    seen_names.insert(name.clone());
-                    let desc = format!("Active global deployment for {}", dep.agent_id);
-                    let mut skill = Skill {
-                        id: dep.skill_id.clone(),
-                        name: name.clone(),
-                        source_alias: dep.source_alias.clone(),
-                        path: dep.target_path.clone(),
-                        description: desc,
-                        version: None,
-                        tags: vec!["global-deployed".to_string()],
-                        author: None,
-                        raw_content: String::new(),
-                    };
-                    Self::load_content_if_empty(&mut skill);
-                    skills.push(skill);
-                }
-            }
-        }
-
-        // 2. Scan physical global agent directories for unmanaged skills
-        for agent_cfg in self.config.agents.values() {
-            if !agent_cfg.enabled {
-                continue;
-            }
-            let glob_dir = expand_path(&agent_cfg.global_dir);
-            let standalone = scan_installed_agent_skills(agent_cfg, &glob_dir, "global");
-            for mut s in standalone {
-                if !seen_names.contains(&s.name) {
-                    seen_names.insert(s.name.clone());
-                    Self::load_content_if_empty(&mut s);
-                    skills.push(s);
-                }
-            }
-        }
-
-        skills
-    }
-
-    fn load_content_if_empty(skill: &mut Skill) {
-        if skill.raw_content.is_empty() {
-            let skill_md = if skill.path.is_dir() {
-                skill.path.join("SKILL.md")
-            } else {
-                skill.path.clone()
-            };
-            if let Ok(content) = std::fs::read_to_string(&skill_md) {
-                skill.raw_content = content;
-            }
-        }
-    }
-
-    pub fn get_project_skills(&self) -> &[Skill] {
-        &self.project_skills
-    }
-
-    pub fn get_global_skills(&self) -> &[Skill] {
-        &self.global_skills
-    }
-
-    pub fn current_source_filter(&self) -> Option<&str> {
-        self.sources_list
-            .get(self.selected_source_idx)
-            .map(|s| s.as_str())
-    }
-
-    pub fn filtered_skills(&self) -> Vec<Skill> {
-        let filter = self.current_source_filter();
-        match filter {
-            Some("installed:project") => {
-                Catalog::new(self.project_skills.clone()).filter(None, &self.search_query)
-            }
-            Some("installed:global") => {
-                Catalog::new(self.global_skills.clone()).filter(None, &self.search_query)
-            }
-            Some("all") | None => self.catalog.filter(None, &self.search_query),
-            Some(src) if src.starts_with("source:") => {
-                let alias = &src["source:".len()..];
-                self.catalog.filter(Some(alias), &self.search_query)
-            }
-            Some(other) => self.catalog.filter(Some(other), &self.search_query),
-        }
-    }
-
-    pub fn current_selected_skill(&self) -> Option<Skill> {
-        let skills = self.filtered_skills();
-        skills.get(self.selected_skill_idx).cloned()
-    }
-
-    pub fn set_status(&mut self, msg: impl Into<String>) {
-        self.status_message = Some((msg.into(), 20)); // ~5 seconds at 250ms tick rate
-    }
-
-    pub fn on_tick(&mut self) {
-        if let Some((_, ref mut ticks)) = self.status_message {
-            if *ticks > 0 {
-                *ticks -= 1;
-            } else {
-                self.status_message = None;
-            }
-        }
-    }
-
-    pub fn handle_key_event(&mut self, key: KeyEvent) -> Result<()> {
-        if let ActiveModal::Deploy(_) = self.active_modal {
-            self.handle_deploy_modal_key(key)?;
-            return Ok(());
-        }
-
-        if let ActiveModal::AddSource(_) = self.active_modal {
-            self.handle_add_source_modal_key(key)?;
-            return Ok(());
-        }
-
-        if let ActiveModal::Confirm(ref modal) = self.active_modal {
-            let action = modal.action.clone();
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    self.execute_confirm_action(action)?;
-                    self.active_modal = ActiveModal::None;
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    self.active_modal = ActiveModal::None;
-                }
-                _ => {}
-            }
-            return Ok(());
-        }
-
-        if let ActiveModal::Help = self.active_modal {
-            if matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?')
-            ) {
-                self.active_modal = ActiveModal::None;
-            }
-            return Ok(());
-        }
-
-        if self.is_searching {
-            match key.code {
-                KeyCode::Esc => {
-                    self.is_searching = false;
-                    self.search_query.clear();
-                    self.selected_skill_idx = 0;
-                }
-                KeyCode::Enter => {
-                    self.is_searching = false;
-                    self.active_pane = ActivePane::Skills;
-                }
-                KeyCode::Backspace => {
-                    self.search_query.pop();
-                    self.selected_skill_idx = 0;
-                }
-                KeyCode::Char(c) => {
-                    self.search_query.push(c);
-                    self.selected_skill_idx = 0;
-                }
-                _ => {}
-            }
-            return Ok(());
-        }
-
-        // Global shortcuts
-        match key.code {
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true;
-                return Ok(());
-            }
-            KeyCode::Char('q') => {
-                self.should_quit = true;
-                return Ok(());
-            }
-            KeyCode::Char('+') | KeyCode::Char('n') | KeyCode::F(2) => {
-                self.active_modal = ActiveModal::AddSource(AddSourceModalState::default());
-                return Ok(());
-            }
-            KeyCode::Char('?') => {
-                self.active_modal = ActiveModal::Help;
-                return Ok(());
-            }
-            KeyCode::Char('/') => {
-                self.is_searching = true;
-                self.search_query.clear();
-                return Ok(());
-            }
-            KeyCode::Tab => {
-                self.active_pane = match self.active_pane {
-                    ActivePane::Sources => ActivePane::Skills,
-                    ActivePane::Skills => ActivePane::Preview,
-                    ActivePane::Preview => ActivePane::Sources,
-                };
-                return Ok(());
-            }
-            KeyCode::BackTab => {
-                self.active_pane = match self.active_pane {
-                    ActivePane::Sources => ActivePane::Preview,
-                    ActivePane::Skills => ActivePane::Sources,
-                    ActivePane::Preview => ActivePane::Skills,
-                };
-                return Ok(());
-            }
-            KeyCode::Char('h') | KeyCode::Left => {
-                self.active_pane = match self.active_pane {
-                    ActivePane::Preview => ActivePane::Skills,
-                    ActivePane::Skills => ActivePane::Sources,
-                    ActivePane::Sources => ActivePane::Sources,
-                };
-                return Ok(());
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                self.active_pane = match self.active_pane {
-                    ActivePane::Sources => ActivePane::Skills,
-                    ActivePane::Skills => ActivePane::Preview,
-                    ActivePane::Preview => ActivePane::Preview,
-                };
-                return Ok(());
-            }
-            _ => {}
-        }
-
-        // Pane-specific navigation
-        match self.active_pane {
-            ActivePane::Sources => self.handle_sources_pane_key(key)?,
-            ActivePane::Skills => self.handle_skills_pane_key(key)?,
-            ActivePane::Preview => self.handle_preview_pane_key(key)?,
-        }
-
+    pub fn reload_all(&mut self) -> Result<()> {
+        self.config = load_or_init(&self.paths)?;
+        self.registry = SourceRegistry::load(&self.paths)?;
+        self.catalog = Catalog::build(&self.registry)?;
+        self.store = DeploymentStore::load(&self.paths)?;
+        self.agents_presence = detect_agents(&self.config, &self.paths.project_root);
+        self.broken_links =
+            find_broken_links(&self.config, &self.store, &self.catalog, &self.paths.project_root);
+        self.clamp_indices();
         Ok(())
     }
 
-    fn handle_sources_pane_key(&mut self, key: KeyEvent) -> Result<()> {
-        match key.code {
-            KeyCode::Char('+') | KeyCode::Char('n') => {
-                self.active_modal = ActiveModal::AddSource(AddSourceModalState::default());
-            }
-            KeyCode::Char('r') | KeyCode::Delete => {
-                if let Some(src_key) = self.sources_list.get(self.selected_source_idx).cloned() {
-                    if let Some(alias) = src_key.strip_prefix("source:") {
-                        let alias = alias.to_string();
-                        self.active_modal = ActiveModal::Confirm(ConfirmModalState {
-                            title: "Remove Skill Source".to_string(),
-                            message: format!(
-                                "Remove source registry entry '{}' from ASM? (y/n)",
-                                alias
-                            ),
-                            action: ConfirmAction::RemoveSource(alias),
-                        });
-                    } else {
-                        self.set_status("System view folders cannot be removed");
-                    }
-                }
-            }
-            KeyCode::Char(' ') | KeyCode::Char('d') => {
-                if let Some(src_key) = self.sources_list.get(self.selected_source_idx).cloned() {
-                    if let Some(alias) = src_key.strip_prefix("source:") {
-                        let status = self.source_registry.toggle(alias)?;
-                        self.reload_sources();
-                        self.reload_catalog();
-                        self.set_status(format!(
-                            "Source '{}' is now {}",
-                            alias,
-                            if status { "Enabled" } else { "Disabled" }
-                        ));
-                    }
-                }
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.selected_source_idx > 0 {
-                    self.selected_source_idx -= 1;
-                    self.selected_skill_idx = 0;
-                    self.preview_scroll = 0;
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.selected_source_idx + 1 < self.sources_list.len() {
-                    self.selected_source_idx += 1;
-                    self.selected_skill_idx = 0;
-                    self.preview_scroll = 0;
-                }
-            }
-            KeyCode::Enter => {
-                self.active_pane = ActivePane::Skills;
-            }
-            KeyCode::Char('s') => {
-                self.sync_remote_sources()?;
-            }
-            _ => {}
-        }
-        Ok(())
+    pub fn set_info(&mut self, msg: impl Into<String>) {
+        self.status_message = Some((msg.into(), false));
     }
 
-    fn handle_add_source_modal_key(&mut self, key: KeyEvent) -> Result<()> {
-        let (submit, cancel) = if let ActiveModal::AddSource(ref mut modal) = self.active_modal {
-            match key.code {
-                KeyCode::Esc => (false, true),
-                KeyCode::Tab | KeyCode::Down => {
-                    modal.focused_field = (modal.focused_field + 1) % 4;
-                    (false, false)
-                }
-                KeyCode::BackTab | KeyCode::Up => {
-                    modal.focused_field = if modal.focused_field == 0 {
-                        3
-                    } else {
-                        modal.focused_field - 1
-                    };
-                    (false, false)
-                }
-                KeyCode::Left | KeyCode::Right => {
-                    if modal.focused_field == 2 {
-                        modal.scope = match modal.scope {
-                            SourceScope::Global => SourceScope::Project,
-                            SourceScope::Project => SourceScope::Global,
-                        };
-                    }
-                    (false, false)
-                }
-                KeyCode::Backspace => {
-                    if modal.focused_field == 0 {
-                        modal.alias.pop();
-                    } else if modal.focused_field == 1 {
-                        modal.location.pop();
-                    }
-                    (false, false)
-                }
-                KeyCode::Char(' ') => {
-                    if modal.focused_field == 2 {
-                        modal.scope = match modal.scope {
-                            SourceScope::Global => SourceScope::Project,
-                            SourceScope::Project => SourceScope::Global,
-                        };
-                    } else if modal.focused_field == 0 {
-                        modal.alias.push(' ');
-                    } else if modal.focused_field == 1 {
-                        modal.location.push(' ');
-                    }
-                    (false, false)
-                }
-                KeyCode::Char(c) => {
-                    if modal.focused_field == 0 {
-                        modal.alias.push(c);
-                    } else if modal.focused_field == 1 {
-                        modal.location.push(c);
-                    }
-                    (false, false)
-                }
-                KeyCode::Enter => {
-                    if modal.focused_field == 3
-                        || (!modal.alias.is_empty() && !modal.location.is_empty())
-                    {
-                        (true, false)
-                    } else {
-                        modal.focused_field = (modal.focused_field + 1) % 4;
-                        (false, false)
-                    }
-                }
-                _ => (false, false),
-            }
-        } else {
-            (false, false)
-        };
-
-        if cancel {
-            self.active_modal = ActiveModal::None;
-        } else if submit {
-            self.execute_add_source()?;
-            self.active_modal = ActiveModal::None;
-        }
-        Ok(())
+    pub fn set_error(&mut self, msg: impl Into<String>) {
+        self.status_message = Some((msg.into(), true));
     }
 
-    fn execute_add_source(&mut self) -> Result<()> {
-        let (alias, location, scope) = if let ActiveModal::AddSource(ref modal) = self.active_modal
-        {
-            (
-                modal.alias.trim().to_string(),
-                modal.location.trim().to_string(),
-                modal.scope.clone(),
-            )
+    pub fn selected_source_alias(&self) -> Option<&str> {
+        if self.selected_source_idx == 0 {
+            None
         } else {
-            return Ok(());
-        };
-
-        if alias.is_empty() || location.is_empty() {
-            self.set_status("Alias and location cannot be empty");
-            return Ok(());
-        }
-
-        let source_type = if location.starts_with("http://")
-            || location.starts_with("https://")
-            || location.starts_with("git@")
-        {
-            SourceType::RemoteGit
-        } else {
-            let path = PathBuf::from(&location);
-            if path.join(".git").exists() {
-                SourceType::LocalGit
-            } else {
-                SourceType::LocalFolder
-            }
-        };
-
-        self.source_registry
-            .add(alias.clone(), location, source_type.clone(), scope)?;
-
-        let cache_dir = expand_path(&self.config.settings.sources_cache_dir);
-        if source_type == SourceType::RemoteGit {
-            if let Some(src) = self
-                .source_registry
+            self.registry
                 .sources
+                .get(self.selected_source_idx - 1)
+                .map(|s| s.alias.as_str())
+        }
+    }
+
+    pub fn visible_skills(&self) -> Vec<(&Skill, SkillStatusSummary)> {
+        let source_filter = self.selected_source_alias();
+        let matched = self.catalog.search(source_filter, &self.search_query);
+
+        matched
+            .into_iter()
+            .filter_map(|skill| {
+                let summary = summarize_skill_status(skill, &self.store);
+                let passes = match self.status_filter {
+                    StatusFilter::All => true,
+                    StatusFilter::DeployedGlobal => summary.is_deployed_global(),
+                    StatusFilter::DeployedProject => summary.is_deployed_project(),
+                    StatusFilter::Unused => summary.is_unused(),
+                    StatusFilter::Disabled => summary.is_disabled_only(),
+                };
+                passes.then_some((skill, summary))
+            })
+            .collect()
+    }
+
+    pub fn highlighted_skill(&self) -> Option<&Skill> {
+        let visible = self.visible_skills();
+        visible.get(self.selected_skill_idx).map(|(s, _)| *s)
+    }
+
+    pub fn target_skill_ids(&self) -> Vec<String> {
+        if !self.checked_skills.is_empty() {
+            let visible = self.visible_skills();
+            let mut ids: Vec<String> = visible
                 .iter()
-                .find(|s| s.alias == alias)
-            {
-                let _ = self.source_registry.sync_remote_source(src, &cache_dir);
+                .filter(|(s, _)| self.checked_skills.contains(&s.qualified_id))
+                .map(|(s, _)| s.qualified_id.clone())
+                .collect();
+            if ids.is_empty() {
+                ids = self.checked_skills.iter().cloned().collect();
             }
+            ids
+        } else if let Some(skill) = self.highlighted_skill() {
+            vec![skill.qualified_id.clone()]
+        } else {
+            Vec::new()
         }
-
-        self.reload_sources();
-        self.reload_catalog();
-        self.set_status(format!("Source '{}' added successfully", alias));
-        Ok(())
     }
 
-    fn handle_skills_pane_key(&mut self, key: KeyEvent) -> Result<()> {
-        let skills_count = self.filtered_skills().len();
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.selected_skill_idx > 0 {
-                    self.selected_skill_idx -= 1;
-                    self.preview_scroll = 0;
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.selected_skill_idx + 1 < skills_count {
-                    self.selected_skill_idx += 1;
-                    self.preview_scroll = 0;
-                }
-            }
-            KeyCode::Char('K') | KeyCode::PageUp => {
-                self.preview_scroll = self.preview_scroll.saturating_sub(5);
-            }
-            KeyCode::Char('J') | KeyCode::PageDown => {
-                self.preview_scroll += 5;
-            }
-            KeyCode::Char(' ') => {
-                if let Some(skill) = self.current_selected_skill() {
-                    if self.selected_skill_ids.contains(&skill.id) {
-                        self.selected_skill_ids.remove(&skill.id);
-                    } else {
-                        self.selected_skill_ids.insert(skill.id);
-                    }
-                }
-            }
-            KeyCode::Char('a') => {
-                self.open_deploy_modal();
-            }
-            KeyCode::Char('d') => {
-                self.toggle_selected_skills()?;
-            }
-            KeyCode::Char('r') | KeyCode::Delete => {
-                self.open_confirm_undeploy();
-            }
-            KeyCode::Char('s') => {
-                self.sync_remote_sources()?;
-            }
-            _ => {}
+    fn clamp_indices(&mut self) {
+        let max_source = self.registry.sources.len();
+        if self.selected_source_idx > max_source {
+            self.selected_source_idx = max_source;
         }
-        Ok(())
+        let skill_count = self.visible_skills().len();
+        if skill_count == 0 {
+            self.selected_skill_idx = 0;
+        } else if self.selected_skill_idx >= skill_count {
+            self.selected_skill_idx = skill_count - 1;
+        }
     }
 
-    fn handle_preview_pane_key(&mut self, key: KeyEvent) -> Result<()> {
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.preview_scroll > 0 {
-                    self.preview_scroll -= 1;
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.preview_scroll += 1;
-            }
-            KeyCode::PageUp => {
-                self.preview_scroll = self.preview_scroll.saturating_sub(10);
-            }
-            KeyCode::PageDown => {
-                self.preview_scroll += 10;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn open_deploy_modal(&mut self) {
-        let mut target_skills = Vec::new();
-        if !self.selected_skill_ids.is_empty() {
-            target_skills.extend(self.selected_skill_ids.iter().cloned());
-        } else if let Some(skill) = self.current_selected_skill() {
-            target_skills.push(skill.id.clone());
-        }
-
-        if target_skills.is_empty() {
-            self.set_status("No skills available to deploy");
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
             return;
         }
 
-        let detected_ids: HashSet<String> = crate::core::detector::detect_agents_in_project(
-            &self.current_project_dir,
-            &self.config.agents,
-        )
-        .into_iter()
-        .map(|d| d.id)
-        .collect();
-
-        let mut agents = Vec::new();
-        for (id, agent) in &self.config.agents {
-            if agent.enabled {
-                let is_detected = detected_ids.contains(id);
-                agents.push(DeployAgentItem {
-                    id: id.clone(),
-                    display_name: agent.display_name.clone(),
-                    selected: is_detected,
-                    detected: is_detected,
-                });
-            }
+        if !matches!(self.modal, ActiveModal::None) {
+            self.handle_modal_key(key);
+            return;
         }
 
-        let default_scope = ScopeChoice::CurrentProject;
+        if self.search_active {
+            self.handle_search_key(key);
+            return;
+        }
 
-        self.active_modal = ActiveModal::Deploy(DeployModalState {
-            mode: self.config.settings.default_deployment_mode.clone(),
-            scope_choice: default_scope,
-            agents,
-            focused_field: 0,
-            selected_agent_idx: 0,
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.modal = ActiveModal::Help,
+            KeyCode::Tab => self.focus = self.focus.next(),
+            KeyCode::BackTab => self.focus = self.focus.prev(),
+            KeyCode::Char('/') => {
+                self.search_active = true;
+            }
+            KeyCode::Esc => {
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.clamp_indices();
+                    self.set_info("Cleared search filter");
+                } else if !self.checked_skills.is_empty() {
+                    self.checked_skills.clear();
+                    self.set_info("Cleared selection");
+                }
+            }
+            KeyCode::Char('f') => {
+                self.status_filter = self.status_filter.next();
+                self.selected_skill_idx = 0;
+                self.preview_scroll = 0;
+                self.set_info(format!("Filter: {}", self.status_filter.label()));
+            }
+            KeyCode::Char('+') | KeyCode::Char('n') | KeyCode::F(2) => {
+                self.modal = ActiveModal::AddSource(AddSourceModal::new());
+            }
+            KeyCode::Char('s') => self.action_sync_sources(),
+            KeyCode::Char('h') => self.action_open_heal_confirm(),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.preview_scroll = self.preview_scroll.saturating_sub(10);
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.preview_scroll = self.preview_scroll.saturating_add(10);
+            }
+            KeyCode::Char('a') => self.action_open_deploy_modal(),
+            KeyCode::Char('d') => self.action_toggle_skills(),
+            KeyCode::Char('m') => self.action_open_migrate_modal(),
+            KeyCode::Char('r') | KeyCode::Delete => self.action_open_remove_confirm(),
+            KeyCode::Char(' ') if self.focus == FocusPane::Skills => self.action_toggle_check(),
+            KeyCode::Enter => self.action_enter(),
+            KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_cursor(-1),
+            KeyCode::PageDown => self.preview_scroll = self.preview_scroll.saturating_add(10),
+            KeyCode::PageUp => self.preview_scroll = self.preview_scroll.saturating_sub(10),
+            _ => {}
+        }
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.search_query.clear();
+                self.search_active = false;
+                self.selected_skill_idx = 0;
+                self.preview_scroll = 0;
+            }
+            KeyCode::Enter => {
+                self.search_active = false;
+            }
+            KeyCode::Backspace => {
+                self.search_query.pop();
+                self.selected_skill_idx = 0;
+                self.preview_scroll = 0;
+            }
+            KeyCode::Char(c) => {
+                self.search_query.push(c);
+                self.selected_skill_idx = 0;
+                self.preview_scroll = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        match self.focus {
+            FocusPane::Sources => {
+                let len = self.registry.sources.len() + 1;
+                let next = (self.selected_source_idx as isize + delta).clamp(0, (len - 1) as isize);
+                self.selected_source_idx = next as usize;
+                self.selected_skill_idx = 0;
+                self.preview_scroll = 0;
+            }
+            FocusPane::Skills => {
+                let len = self.visible_skills().len();
+                if len > 0 {
+                    let next = (self.selected_skill_idx as isize + delta).clamp(0, (len - 1) as isize);
+                    self.selected_skill_idx = next as usize;
+                    self.preview_scroll = 0;
+                }
+            }
+            FocusPane::Preview => {
+                if delta > 0 {
+                    self.preview_scroll = self.preview_scroll.saturating_add(delta as u16);
+                } else {
+                    self.preview_scroll = self.preview_scroll.saturating_sub((-delta) as u16);
+                }
+            }
+        }
+    }
+
+    fn action_toggle_check(&mut self) {
+        let Some(skill) = self.highlighted_skill().map(|s| s.qualified_id.clone()) else {
+            return;
+        };
+        if !self.checked_skills.remove(&skill) {
+            self.checked_skills.insert(skill);
+        }
+        self.move_cursor(1);
+    }
+
+    fn action_enter(&mut self) {
+        match self.focus {
+            FocusPane::Sources => {
+                if self.selected_source_idx > 0 {
+                    if let Some(src) = self.registry.sources.get(self.selected_source_idx - 1) {
+                        let alias = src.alias.clone();
+                        let next_enabled = !src.enabled;
+                        match self.registry.set_enabled(&self.paths, &alias, next_enabled) {
+                            Ok(()) => {
+                                let _ = self.reload_all();
+                                let state = if next_enabled { "enabled" } else { "disabled" };
+                                self.set_info(format!("Source '{alias}' {state}"));
+                            }
+                            Err(e) => self.set_error(e.to_string()),
+                        }
+                    }
+                }
+            }
+            FocusPane::Skills | FocusPane::Preview => {
+                if self.highlighted_skill().is_some() {
+                    self.modal = ActiveModal::Details;
+                }
+            }
+        }
+    }
+
+    fn action_sync_sources(&mut self) {
+        let results = self.registry.sync_all(&self.paths);
+        let mut updated = 0usize;
+        let mut errors = Vec::new();
+        for res in results {
+            match res {
+                Ok(r) if r.updated => updated += 1,
+                Ok(_) => {}
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+        let _ = self.reload_all();
+        if errors.is_empty() {
+            self.set_info(format!("Synced sources ({updated} updated)"));
+        } else {
+            self.set_error(format!("Sync completed with errors: {}", errors.join("; ")));
+        }
+    }
+
+    fn action_open_deploy_modal(&mut self) {
+        let skill_ids = self.target_skill_ids();
+        if skill_ids.is_empty() {
+            self.set_error("No skill selected to deploy");
+            return;
+        }
+        let agent_ids: Vec<String> = self
+            .config
+            .agents
+            .iter()
+            .filter(|(_, cfg)| cfg.enabled)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let selected_agents: BTreeSet<String> = agent_ids.iter().cloned().collect();
+
+        self.modal = ActiveModal::Deploy(DeployModal {
+            skill_ids,
+            mode: self.config.settings.default_deployment_mode,
+            scope_choice: DeployScopeChoice::CurrentProject,
+            custom_project_dir: None,
+            agent_ids,
+            selected_agents,
+            cursor: 0,
         });
     }
 
-    fn handle_deploy_modal_key(&mut self, key: KeyEvent) -> Result<()> {
-        let (execute_deploy, cancel) = if let ActiveModal::Deploy(ref mut modal) = self.active_modal
-        {
-            match key.code {
-                KeyCode::Esc => (false, true),
-                KeyCode::Tab | KeyCode::Down => {
-                    modal.focused_field = (modal.focused_field + 1) % 4;
-                    (false, false)
-                }
-                KeyCode::BackTab | KeyCode::Up => {
-                    modal.focused_field = if modal.focused_field == 0 {
-                        3
-                    } else {
-                        modal.focused_field - 1
-                    };
-                    (false, false)
-                }
-                KeyCode::Left | KeyCode::Right => {
-                    if modal.focused_field == 0 {
-                        modal.mode = match modal.mode {
-                            DeployMode::Symlink => DeployMode::Copy,
-                            DeployMode::Copy => DeployMode::Symlink,
-                        };
-                    } else if modal.focused_field == 1 {
-                        modal.scope_choice = match modal.scope_choice {
-                            ScopeChoice::CurrentProject => ScopeChoice::Global,
-                            ScopeChoice::Global => ScopeChoice::CurrentProject,
-                        };
-                    }
-                    (false, false)
-                }
-                KeyCode::Char(' ') => {
-                    if modal.focused_field == 2 {
-                        if let Some(agent) = modal.agents.get_mut(modal.selected_agent_idx) {
-                            agent.selected = !agent.selected;
-                        }
-                    }
-                    (false, false)
-                }
-                KeyCode::Char('k') => {
-                    if modal.focused_field == 2 && modal.selected_agent_idx > 0 {
-                        modal.selected_agent_idx -= 1;
-                    }
-                    (false, false)
-                }
-                KeyCode::Char('j') => {
-                    if modal.focused_field == 2 && modal.selected_agent_idx + 1 < modal.agents.len()
-                    {
-                        modal.selected_agent_idx += 1;
-                    }
-                    (false, false)
-                }
-                KeyCode::Enter
-                    if modal.focused_field == 3
-                        || modal.focused_field == 0
-                        || modal.focused_field == 1 =>
-                {
-                    (true, false)
-                }
-                _ => (false, false),
-            }
-        } else {
-            (false, false)
-        };
-
-        if cancel {
-            self.active_modal = ActiveModal::None;
-        } else if execute_deploy {
-            self.execute_deployment()?;
-            self.active_modal = ActiveModal::None;
-        }
-
-        Ok(())
-    }
-
-    fn execute_deployment(&mut self) -> Result<()> {
-        let (mode, scope_choice, selected_agent_ids) =
-            if let ActiveModal::Deploy(ref modal) = self.active_modal {
-                let agents: Vec<String> = modal
-                    .agents
-                    .iter()
-                    .filter(|a| a.selected)
-                    .map(|a| a.id.clone())
-                    .collect();
-                (modal.mode.clone(), modal.scope_choice, agents)
-            } else {
-                return Ok(());
-            };
-
-        if selected_agent_ids.is_empty() {
-            self.set_status("No agents selected. Press [Space] on an agent to select it.");
-            return Ok(());
-        }
-
-        let scope = match scope_choice {
-            ScopeChoice::Global => Scope::Global,
-            ScopeChoice::CurrentProject => Scope::Project(self.current_project_dir.clone()),
-        };
-
-        let skills_to_deploy: Vec<Skill> = if !self.selected_skill_ids.is_empty() {
-            self.filtered_skills()
-                .into_iter()
-                .filter(|s| self.selected_skill_ids.contains(&s.id))
-                .collect()
-        } else if let Some(skill) = self.current_selected_skill() {
-            vec![skill]
-        } else {
-            Vec::new()
-        };
-
-        let mut deployed_count = 0;
-        for skill in &skills_to_deploy {
-            for agent_id in &selected_agent_ids {
-                if let Some(agent_cfg) = self.config.agents.get(agent_id) {
-                    DeployController::deploy(
-                        &mut self.manifest,
-                        skill,
-                        agent_id,
-                        agent_cfg,
-                        scope.clone(),
-                        mode.clone(),
-                    )?;
-                    deployed_count += 1;
-                }
-            }
-        }
-
-        self.selected_skill_ids.clear();
-        self.reload_catalog();
-        self.set_status(format!(
-            "Successfully deployed {} skill instance(s) using {:?}",
-            deployed_count, mode
-        ));
-        Ok(())
-    }
-
-    fn open_confirm_undeploy(&mut self) {
-        let filter = self.current_source_filter();
-        let target_skills: Vec<Skill> = if !self.selected_skill_ids.is_empty() {
-            self.filtered_skills()
-                .into_iter()
-                .filter(|s| self.selected_skill_ids.contains(&s.id))
-                .collect()
-        } else if let Some(skill) = self.current_selected_skill() {
-            vec![skill]
-        } else {
-            Vec::new()
-        };
-
-        if target_skills.is_empty() {
-            self.set_status("No skills selected for removal");
+    fn action_toggle_skills(&mut self) {
+        let ids = self.target_skill_ids();
+        if ids.is_empty() {
+            self.set_error("No skill selected to toggle");
             return;
         }
 
-        let skill_names: Vec<String> = target_skills.iter().map(|s| s.name.clone()).collect();
-        let names_str = if skill_names.len() == 1 {
-            format!("'{}'", skill_names[0])
-        } else {
-            format!("{} skill(s)", skill_names.len())
+        if ids.len() > 1 && self.config.settings.confirm_destructive_actions {
+            let any_enabled = ids.iter().any(|id| {
+                self.catalog
+                    .resolve(id)
+                    .map(|s| summarize_skill_status(s, &self.store))
+                    .is_ok_and(|sum| sum.global_enabled + sum.project_enabled > 0)
+            });
+            if any_enabled {
+                self.modal = ActiveModal::Confirm(ConfirmModal {
+                    title: "Confirm Bulk Disable".to_string(),
+                    summary_lines: vec![
+                        format!("Toggle {} selected skills?", ids.len()),
+                        "Symlinks will be detached and Copies moved to the managed vault."
+                            .to_string(),
+                    ],
+                    action: ConfirmAction::BulkDisable { skill_ids: ids },
+                    selected_yes: true,
+                });
+                return;
+            }
+        }
+
+        self.execute_toggle_skills(&ids);
+    }
+
+    fn execute_toggle_skills(&mut self, ids: &[String]) {
+        let scope_filter = match self.status_filter {
+            StatusFilter::DeployedGlobal => Some(Scope::Global),
+            StatusFilter::DeployedProject => Some(Scope::Project(self.paths.project_root.clone())),
+            _ => None,
         };
 
-        match filter {
-            Some("installed:project") => {
-                self.active_modal = ActiveModal::Confirm(ConfirmModalState {
-                    title: "Delete Skill from Project".to_string(),
-                    message: format!(
-                        "Permanently delete {} from Current Project agent directories? (y/n)",
-                        names_str
-                    ),
-                    action: ConfirmAction::UndeployProject(target_skills),
-                });
+        let mut toggled = 0usize;
+        let mut last_state = false;
+        let mut errors = Vec::new();
+        for id in ids {
+            if let Ok(skill) = self.catalog.resolve(id) {
+                let s_id = skill.qualified_id.clone();
+                let s_name = skill.name.clone();
+                match toggle_skill(
+                    &self.paths,
+                    &mut self.store,
+                    &s_id,
+                    &s_name,
+                    scope_filter.as_ref(),
+                    None,
+                ) {
+                    Ok((now_enabled, n)) => {
+                        toggled += n;
+                        last_state = now_enabled;
+                    }
+                    Err(e) => errors.push(e.to_string()),
+                }
             }
-            Some("installed:global") => {
-                self.active_modal = ActiveModal::Confirm(ConfirmModalState {
-                    title: "Delete Skill from Global".to_string(),
-                    message: format!(
-                        "Permanently delete {} from Global agent directories (~/.agents/skills)? (y/n)",
-                        names_str
-                    ),
-                    action: ConfirmAction::UndeployGlobal(target_skills),
-                });
-            }
-            _ => {
-                self.active_modal = ActiveModal::Confirm(ConfirmModalState {
-                    title: "Undeploy Skill".to_string(),
-                    message: format!(
-                        "Remove/undeploy {} from all active deployed agents? (y/n)",
-                        names_str
-                    ),
-                    action: ConfirmAction::UndeployAll(target_skills),
-                });
-            }
+        }
+
+        let _ = self.reload_all();
+        if toggled > 0 {
+            let label = if last_state { "Enabled" } else { "Disabled" };
+            self.set_info(format!("{label} {toggled} deployment(s)"));
+        } else if !errors.is_empty() {
+            self.set_error(errors.join("; "));
         }
     }
 
-    fn execute_confirm_action(&mut self, action: ConfirmAction) -> Result<()> {
-        match action {
-            ConfirmAction::UndeployProject(skills) => {
-                let mut removed_count = 0;
-                for skill in skills {
-                    // 1. Remove from manifest for current project
-                    let to_remove: Vec<(String, String, Scope)> = self
-                        .manifest
-                        .deployments
-                        .iter()
-                        .filter(|d| {
-                            let in_proj = matches!(&d.scope, Scope::Project(p) if p == &self.current_project_dir);
-                            let matches_name = d.skill_id == skill.id
-                                || d.skill_id.ends_with(&format!("/{}", skill.name))
-                                || d.target_path == skill.path;
-                            in_proj && matches_name
-                        })
-                        .map(|d| (d.skill_id.clone(), d.agent_id.clone(), d.scope.clone()))
-                        .collect();
-
-                    for (s_id, a_id, sc) in to_remove {
-                        DeployController::undeploy(&mut self.manifest, &s_id, &a_id, &sc)?;
-                        removed_count += 1;
-                    }
-
-                    // 2. Remove physical project files/symlinks
-                    for agent_cfg in self.config.agents.values() {
-                        let proj_agent_dir = self.current_project_dir.join(&agent_cfg.project_dir);
-                        let target = proj_agent_dir.join(&skill.name);
-                        if target.exists() || target.is_symlink() {
-                            let _ = remove_path(&target);
-                            removed_count += 1;
-                        }
-                        let file_target = proj_agent_dir
-                            .join(agent_cfg.target_file.replace("{skill_name}", &skill.name));
-                        if file_target.exists() {
-                            let _ = remove_path(&file_target);
-                            removed_count += 1;
-                        }
-                    }
-                }
-                self.selected_skill_ids.clear();
-                self.reload_catalog();
-                self.set_status(format!("Removed {} project skill target(s)", removed_count));
-            }
-            ConfirmAction::UndeployGlobal(skills) => {
-                let mut removed_count = 0;
-                for skill in skills {
-                    // 1. Remove from manifest for global
-                    let to_remove: Vec<(String, String, Scope)> = self
-                        .manifest
-                        .deployments
-                        .iter()
-                        .filter(|d| {
-                            let in_glob = matches!(&d.scope, Scope::Global);
-                            let matches_name = d.skill_id == skill.id
-                                || d.skill_id.ends_with(&format!("/{}", skill.name))
-                                || d.target_path == skill.path;
-                            in_glob && matches_name
-                        })
-                        .map(|d| (d.skill_id.clone(), d.agent_id.clone(), d.scope.clone()))
-                        .collect();
-
-                    for (s_id, a_id, sc) in to_remove {
-                        DeployController::undeploy(&mut self.manifest, &s_id, &a_id, &sc)?;
-                        removed_count += 1;
-                    }
-
-                    // 2. Remove physical global files/symlinks
-                    for agent_cfg in self.config.agents.values() {
-                        let glob_agent_dir = expand_path(&agent_cfg.global_dir);
-                        let target = glob_agent_dir.join(&skill.name);
-                        if target.exists() || target.is_symlink() {
-                            let _ = remove_path(&target);
-                            removed_count += 1;
-                        }
-                        let file_target = glob_agent_dir
-                            .join(agent_cfg.target_file.replace("{skill_name}", &skill.name));
-                        if file_target.exists() {
-                            let _ = remove_path(&file_target);
-                            removed_count += 1;
-                        }
-                    }
-                }
-                self.selected_skill_ids.clear();
-                self.reload_catalog();
-                self.set_status(format!("Removed {} global skill target(s)", removed_count));
-            }
-            ConfirmAction::UndeployAll(skills) => {
-                let mut removed_count = 0;
-                for skill in skills {
-                    let deployments = self.manifest.get_deployments_for_skill(&skill.id);
-                    let to_remove: Vec<(String, String, Scope)> = deployments
-                        .into_iter()
-                        .map(|d| (d.skill_id.clone(), d.agent_id.clone(), d.scope.clone()))
-                        .collect();
-
-                    for (s_id, a_id, sc) in to_remove {
-                        DeployController::undeploy(&mut self.manifest, &s_id, &a_id, &sc)?;
-                        removed_count += 1;
-                    }
-                }
-                self.selected_skill_ids.clear();
-                self.reload_catalog();
-                self.set_status(format!("Undeployed {} skill instance(s)", removed_count));
-            }
-            ConfirmAction::RemoveSource(alias) => {
-                self.source_registry.remove(&alias)?;
-                self.reload_sources();
-                self.reload_catalog();
-                self.set_status(format!("Removed source '{}' from registry", alias));
-            }
-        }
-        Ok(())
+    fn action_open_migrate_modal(&mut self) {
+        let Some(skill) = self.highlighted_skill() else {
+            self.set_error("Highlight a skill to migrate");
+            return;
+        };
+        let summary = summarize_skill_status(skill, &self.store);
+        let default_dir = if summary.global_enabled > 0 {
+            MigrateDirection::GlobalToCurrentProject
+        } else {
+            MigrateDirection::CurrentProjectToGlobal
+        };
+        self.modal = ActiveModal::Migrate(MigrateModal {
+            skill_id: skill.qualified_id.clone(),
+            skill_name: skill.name.clone(),
+            direction: default_dir,
+            custom_project_dir: None,
+            cursor: 0,
+        });
     }
 
-    fn toggle_selected_skills(&mut self) -> Result<()> {
-        let is_proj = self.current_source_filter() == Some("installed:project");
-        let is_glob = self.current_source_filter() == Some("installed:global");
+    fn action_open_remove_confirm(&mut self) {
+        if self.focus == FocusPane::Sources {
+            if self.selected_source_idx == 0 {
+                self.set_error("Cannot remove 'All Sources'");
+                return;
+            }
+            if let Some(src) = self.registry.sources.get(self.selected_source_idx - 1) {
+                self.modal = ActiveModal::Confirm(ConfirmModal {
+                    title: "Remove Source Registry Entry".to_string(),
+                    summary_lines: vec![
+                        format!("Source: {} ({})", src.alias, src.scope.label()),
+                        format!("URI: {}", src.uri),
+                        "Local directories on disk are preserved; remote caches are cleaned."
+                            .to_string(),
+                    ],
+                    action: ConfirmAction::RemoveSource {
+                        alias: src.alias.clone(),
+                        scope: src.scope,
+                    },
+                    selected_yes: false,
+                });
+            }
+            return;
+        }
 
-        let target_skills: Vec<Skill> = if !self.selected_skill_ids.is_empty() {
-            self.filtered_skills()
-                .into_iter()
-                .filter(|s| self.selected_skill_ids.contains(&s.id))
-                .collect()
-        } else if let Some(skill) = self.current_selected_skill() {
-            vec![skill]
-        } else {
-            Vec::new()
+        let skill_ids = self.target_skill_ids();
+        if skill_ids.is_empty() {
+            self.set_error("No skill selected to remove");
+            return;
+        }
+        let scope_hint = match self.status_filter {
+            StatusFilter::DeployedGlobal => Some(Scope::Global),
+            StatusFilter::DeployedProject => Some(Scope::Project(self.paths.project_root.clone())),
+            _ => None,
         };
+        let scope_text = scope_hint
+            .as_ref()
+            .map(|s| s.label())
+            .unwrap_or("All scopes (Global & Project)");
 
-        let mut toggled_count = 0;
-        for skill in target_skills {
-            let deployments = self.manifest.get_deployments_for_skill(&skill.id);
-            let to_toggle: Vec<(String, String, Scope)> = deployments
-                .into_iter()
-                .filter(|d| {
-                    if is_proj {
-                        matches!(&d.scope, Scope::Project(p) if p == &self.current_project_dir)
-                    } else if is_glob {
-                        matches!(&d.scope, Scope::Global)
+        self.modal = ActiveModal::Confirm(ConfirmModal {
+            title: "Confirm Undeploy / Remove Skill".to_string(),
+            summary_lines: vec![
+                format!("Skills: {}", skill_ids.join(", ")),
+                format!("Scope: {scope_text}"),
+                "This unlinks/deletes deployed target files and removes manifest records."
+                    .to_string(),
+            ],
+            action: ConfirmAction::RemoveSkills {
+                skill_ids,
+                scope_hint,
+            },
+            selected_yes: false,
+        });
+    }
+
+    fn action_open_heal_confirm(&mut self) {
+        if self.broken_links.is_empty() {
+            self.set_info("No broken symlinks detected");
+            return;
+        }
+        let mut lines = vec![format!(
+            "Found {} broken symlink(s):",
+            self.broken_links.len()
+        )];
+        for issue in self.broken_links.iter().take(5) {
+            let act = if issue.can_repoint {
+                "repoint"
+            } else {
+                "remove"
+            };
+            lines.push(format!("• {} [{}] -> {act}", issue.skill_name, issue.agent_id));
+        }
+        self.modal = ActiveModal::Confirm(ConfirmModal {
+            title: "Heal Broken Symlinks".to_string(),
+            summary_lines: lines,
+            action: ConfirmAction::HealBrokenLinks,
+            selected_yes: true,
+        });
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) {
+        let current = std::mem::replace(&mut self.modal, ActiveModal::None);
+        match current {
+            ActiveModal::None => {}
+            ActiveModal::Help | ActiveModal::Details => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?')) {
+                    self.modal = ActiveModal::None;
+                } else {
+                    self.modal = current;
+                }
+            }
+            ActiveModal::AddSource(mut m) => match key.code {
+                KeyCode::Esc => self.modal = ActiveModal::None,
+                KeyCode::Tab | KeyCode::Down => {
+                    m.next_field();
+                    self.modal = ActiveModal::AddSource(m);
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    m.prev_field();
+                    self.modal = ActiveModal::AddSource(m);
+                }
+                KeyCode::Char(' ') if m.field == AddSourceField::Scope => {
+                    m.scope = match m.scope {
+                        SourceScope::Global => SourceScope::Project,
+                        SourceScope::Project => SourceScope::Global,
+                    };
+                    self.modal = ActiveModal::AddSource(m);
+                }
+                KeyCode::Left | KeyCode::Right if m.field == AddSourceField::Scope => {
+                    m.scope = match m.scope {
+                        SourceScope::Global => SourceScope::Project,
+                        SourceScope::Project => SourceScope::Global,
+                    };
+                    self.modal = ActiveModal::AddSource(m);
+                }
+                KeyCode::Enter => {
+                    if m.field != AddSourceField::Submit && (m.alias.is_empty() || m.uri.is_empty()) {
+                        m.next_field();
+                        self.modal = ActiveModal::AddSource(m);
                     } else {
-                        true
+                        let cache_dir = resolve_sources_cache_dir(&self.paths, &self.config);
+                        match self.registry.add_source(
+                            &self.paths,
+                            &cache_dir,
+                            &m.alias,
+                            &m.uri,
+                            m.scope,
+                        ) {
+                            Ok(entry) => {
+                                let _ = self.reload_all();
+                                self.set_info(format!(
+                                    "Added {} source '{}'",
+                                    entry.scope.label(),
+                                    entry.alias
+                                ));
+                            }
+                            Err(e) => {
+                                m.error = Some(e.to_string());
+                                self.modal = ActiveModal::AddSource(m);
+                            }
+                        }
                     }
-                })
-                .map(|d| (d.skill_id.clone(), d.agent_id.clone(), d.scope.clone()))
-                .collect();
-
-            for (s_id, a_id, sc) in to_toggle {
-                DeployController::toggle(&mut self.manifest, &s_id, &a_id, &sc)?;
-                toggled_count += 1;
-            }
+                }
+                KeyCode::Backspace => {
+                    match m.field {
+                        AddSourceField::Alias => {
+                            m.alias.pop();
+                        }
+                        AddSourceField::Uri => {
+                            m.uri.pop();
+                        }
+                        _ => {}
+                    }
+                    self.modal = ActiveModal::AddSource(m);
+                }
+                KeyCode::Char(c) => {
+                    match m.field {
+                        AddSourceField::Alias => m.alias.push(c),
+                        AddSourceField::Uri => m.uri.push(c),
+                        _ => {}
+                    }
+                    self.modal = ActiveModal::AddSource(m);
+                }
+                _ => self.modal = ActiveModal::AddSource(m),
+            },
+            ActiveModal::Deploy(mut m) => match key.code {
+                KeyCode::Esc => self.modal = ActiveModal::None,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    m.cursor = m.cursor.saturating_sub(1);
+                    self.modal = ActiveModal::Deploy(m);
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                    if m.cursor + 1 < m.total_rows() {
+                        m.cursor += 1;
+                    } else {
+                        m.cursor = 0;
+                    }
+                    self.modal = ActiveModal::Deploy(m);
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
+                    match m.cursor {
+                        0 => {
+                            m.mode = match m.mode {
+                                DeploymentMode::Symlink => DeploymentMode::Copy,
+                                DeploymentMode::Copy => DeploymentMode::Symlink,
+                            };
+                            self.modal = ActiveModal::Deploy(m);
+                        }
+                        1 => {
+                            m.scope_choice = match m.scope_choice {
+                                DeployScopeChoice::Global => DeployScopeChoice::CurrentProject,
+                                DeployScopeChoice::CurrentProject => {
+                                    DeployScopeChoice::SelectedProject
+                                }
+                                DeployScopeChoice::SelectedProject => DeployScopeChoice::Global,
+                            };
+                            self.modal = ActiveModal::Deploy(m);
+                        }
+                        idx if idx >= 2 && idx < 2 + m.agent_ids.len() => {
+                            let agent = m.agent_ids[idx - 2].clone();
+                            if !m.selected_agents.remove(&agent) {
+                                m.selected_agents.insert(agent);
+                            }
+                            self.modal = ActiveModal::Deploy(m);
+                        }
+                        _ => self.modal = ActiveModal::Deploy(m),
+                    }
+                }
+                KeyCode::Enter => {
+                    if m.cursor == 1 && m.scope_choice == DeployScopeChoice::SelectedProject {
+                        let start = m
+                            .custom_project_dir
+                            .clone()
+                            .unwrap_or_else(|| self.paths.project_root.clone());
+                        self.modal = ActiveModal::DirBrowser(DirBrowserModal::new(
+                            start,
+                            BrowserReturnTarget::Deploy(m),
+                        ));
+                    } else if m.cursor == m.confirm_row() || m.cursor >= 2 {
+                        let scope = m.resolved_scope(&self.paths.project_root);
+                        let agents: Vec<String> = m.selected_agents.iter().cloned().collect();
+                        self.execute_deploy(
+                            PendingDeploymentParams {
+                                skill_ids: m.skill_ids,
+                                mode: m.mode,
+                                scope,
+                                agent_ids: agents,
+                            },
+                            ConflictPolicy::Ask,
+                        );
+                    } else {
+                        m.cursor += 1;
+                        self.modal = ActiveModal::Deploy(m);
+                    }
+                }
+                _ => self.modal = ActiveModal::Deploy(m),
+            },
+            ActiveModal::Migrate(mut m) => match key.code {
+                KeyCode::Esc => self.modal = ActiveModal::None,
+                KeyCode::Up | KeyCode::Down | KeyCode::Tab => {
+                    m.cursor = if m.cursor == 0 { 1 } else { 0 };
+                    self.modal = ActiveModal::Migrate(m);
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if m.cursor == 0 => {
+                    m.direction = m.direction.next();
+                    self.modal = ActiveModal::Migrate(m);
+                }
+                KeyCode::Enter => {
+                    if m.cursor == 0
+                        && m.direction == MigrateDirection::CurrentProjectToSelectedProject
+                    {
+                        let start = m
+                            .custom_project_dir
+                            .clone()
+                            .unwrap_or_else(|| self.paths.project_root.clone());
+                        self.modal = ActiveModal::DirBrowser(DirBrowserModal::new(
+                            start,
+                            BrowserReturnTarget::Migrate(m),
+                        ));
+                    } else {
+                        let (from_scope, to_scope) = match m.direction {
+                            MigrateDirection::GlobalToCurrentProject => (
+                                Scope::Global,
+                                Scope::Project(self.paths.project_root.clone()),
+                            ),
+                            MigrateDirection::CurrentProjectToGlobal => (
+                                Scope::Project(self.paths.project_root.clone()),
+                                Scope::Global,
+                            ),
+                            MigrateDirection::CurrentProjectToSelectedProject => (
+                                Scope::Project(self.paths.project_root.clone()),
+                                Scope::Project(
+                                    m.custom_project_dir
+                                        .clone()
+                                        .unwrap_or_else(|| self.paths.project_root.clone()),
+                                ),
+                            ),
+                        };
+                        match migrate_skill(
+                            &self.paths,
+                            &self.config,
+                            &mut self.store,
+                            &self.catalog,
+                            &m.skill_id,
+                            &m.skill_name,
+                            &from_scope,
+                            &to_scope,
+                            ConflictPolicy::BackupAndOverwrite,
+                        ) {
+                            Ok(rep) => {
+                                let _ = self.reload_all();
+                                self.set_info(format!(
+                                    "Migrated '{}' ({} target(s))",
+                                    m.skill_name,
+                                    rep.deployed.len()
+                                ));
+                            }
+                            Err(e) => self.set_error(e.to_string()),
+                        }
+                    }
+                }
+                _ => self.modal = ActiveModal::Migrate(m),
+            },
+            ActiveModal::DirBrowser(mut b) => match key.code {
+                KeyCode::Esc => match *b.return_to {
+                    BrowserReturnTarget::Deploy(d) => self.modal = ActiveModal::Deploy(d),
+                    BrowserReturnTarget::Migrate(m) => self.modal = ActiveModal::Migrate(m),
+                },
+                KeyCode::Up | KeyCode::Char('k') => {
+                    b.selected = b.selected.saturating_sub(1);
+                    self.modal = ActiveModal::DirBrowser(b);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !b.entries.is_empty() && b.selected + 1 < b.entries.len() {
+                        b.selected += 1;
+                    }
+                    self.modal = ActiveModal::DirBrowser(b);
+                }
+                KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
+                    b.go_up();
+                    self.modal = ActiveModal::DirBrowser(b);
+                }
+                KeyCode::Enter | KeyCode::Right => {
+                    b.enter_selected();
+                    self.modal = ActiveModal::DirBrowser(b);
+                }
+                KeyCode::Char(' ') | KeyCode::Char('s') => {
+                    let chosen = b.current_dir.clone();
+                    match *b.return_to {
+                        BrowserReturnTarget::Deploy(mut d) => {
+                            d.custom_project_dir = Some(chosen);
+                            d.scope_choice = DeployScopeChoice::SelectedProject;
+                            d.cursor = d.confirm_row();
+                            self.modal = ActiveModal::Deploy(d);
+                        }
+                        BrowserReturnTarget::Migrate(mut m) => {
+                            m.custom_project_dir = Some(chosen);
+                            m.cursor = 1;
+                            self.modal = ActiveModal::Migrate(m);
+                        }
+                    }
+                }
+                _ => self.modal = ActiveModal::DirBrowser(b),
+            },
+            ActiveModal::Confirm(mut c) => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') => self.modal = ActiveModal::None,
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
+                    c.selected_yes = !c.selected_yes;
+                    self.modal = ActiveModal::Confirm(c);
+                }
+                KeyCode::Char('y') => self.execute_confirm_action(c.action),
+                KeyCode::Enter => {
+                    if c.selected_yes {
+                        self.execute_confirm_action(c.action);
+                    }
+                }
+                _ => self.modal = ActiveModal::Confirm(c),
+            },
+            ActiveModal::Conflict(mut c) => match key.code {
+                KeyCode::Esc => {
+                    self.set_info("Deployment aborted");
+                    self.modal = ActiveModal::None;
+                }
+                KeyCode::Left | KeyCode::Up => {
+                    c.selected_option = c.selected_option.saturating_sub(1);
+                    self.modal = ActiveModal::Conflict(c);
+                }
+                KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
+                    c.selected_option = (c.selected_option + 1) % 3;
+                    self.modal = ActiveModal::Conflict(c);
+                }
+                KeyCode::Enter => match c.selected_option {
+                    0 => self.execute_deploy(c.pending, ConflictPolicy::BackupAndOverwrite),
+                    1 => self.execute_deploy(c.pending, ConflictPolicy::Skip),
+                    _ => self.set_info("Deployment aborted"),
+                },
+                _ => self.modal = ActiveModal::Conflict(c),
+            },
         }
-
-        if toggled_count > 0 {
-            self.set_status(format!("Toggled state for {} deployment(s)", toggled_count));
-        } else {
-            self.set_status("Selected skill has no active deployment to toggle");
-        }
-        Ok(())
     }
 
-    pub fn sync_remote_sources(&mut self) -> Result<()> {
-        let cache_dir = expand_path(&self.config.settings.sources_cache_dir);
-        let mut synced = 0;
-        for source in &self.source_registry.sources {
-            if source.source_type == SourceType::RemoteGit && source.enabled {
-                self.source_registry
-                    .sync_remote_source(source, &cache_dir)?;
-                synced += 1;
+    fn execute_deploy(&mut self, pending: PendingDeploymentParams, policy: ConflictPolicy) {
+        let mut resolved_skills = Vec::new();
+        for id in &pending.skill_ids {
+            if let Ok(skill) = self.catalog.resolve(id) {
+                resolved_skills.push(skill);
             }
         }
-        self.reload_catalog();
-        self.set_status(format!("Synchronized {} remote source(s)", synced));
-        Ok(())
+
+        if resolved_skills.is_empty() {
+            self.set_error("Selected skills could not be resolved");
+            return;
+        }
+
+        let mut target_store = match &pending.scope {
+            Scope::Project(root) if *root != self.store.project_root => {
+                match DeploymentStore::load_with_project(&self.paths, root) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.set_error(e.to_string());
+                        return;
+                    }
+                }
+            }
+            _ => self.store.clone(),
+        };
+
+        match deploy_skills(
+            &self.paths,
+            &self.config,
+            &mut target_store,
+            &resolved_skills,
+            pending.mode,
+            &pending.scope,
+            &pending.agent_ids,
+            policy,
+        ) {
+            Ok(report) => {
+                if !report.conflicts.is_empty() && policy == ConflictPolicy::Ask {
+                    self.modal = ActiveModal::Conflict(ConflictModal {
+                        conflicts: report.conflicts,
+                        pending,
+                        selected_option: 0,
+                    });
+                    return;
+                }
+                self.checked_skills.clear();
+                let _ = self.reload_all();
+                self.set_info(format!(
+                    "Deployed {} target(s) ({} skipped, {} backed up)",
+                    report.deployed.len(),
+                    report.skipped.len(),
+                    report.backups.len()
+                ));
+            }
+            Err(e) => self.set_error(e.to_string()),
+        }
+    }
+
+    fn execute_confirm_action(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::RemoveSkills {
+                skill_ids,
+                scope_hint,
+            } => {
+                let mut total = 0usize;
+                for id in &skill_ids {
+                    if let Ok(skill) = self.catalog.resolve(id) {
+                        let s_id = skill.qualified_id.clone();
+                        let s_name = skill.name.clone();
+                        if let Ok(n) = remove_skill(
+                            &self.paths,
+                            &mut self.store,
+                            &s_id,
+                            &s_name,
+                            scope_hint.as_ref(),
+                            None,
+                        ) {
+                            total += n;
+                        }
+                    }
+                }
+                self.checked_skills.clear();
+                let _ = self.reload_all();
+                self.set_info(format!("Removed {total} deployment(s)"));
+            }
+            ConfirmAction::RemoveSource { alias, scope } => {
+                let cache_dir = resolve_sources_cache_dir(&self.paths, &self.config);
+                match self
+                    .registry
+                    .remove_source(&self.paths, &cache_dir, &alias, Some(scope))
+                {
+                    Ok(_) => {
+                        let _ = self.reload_all();
+                        self.set_info(format!("Removed source '{alias}'"));
+                    }
+                    Err(e) => self.set_error(e.to_string()),
+                }
+            }
+            ConfirmAction::BulkDisable { skill_ids } => {
+                self.execute_toggle_skills(&skill_ids);
+            }
+            ConfirmAction::HealBrokenLinks => {
+                match heal_broken_links(&self.paths, &self.config, &mut self.store, &self.catalog)
+                {
+                    Ok((repointed, cleaned)) => {
+                        let _ = self.reload_all();
+                        self.set_info(format!(
+                            "Healed broken links: {repointed} repointed, {cleaned} cleaned"
+                        ));
+                    }
+                    Err(e) => self.set_error(e.to_string()),
+                }
+            }
+        }
     }
 }

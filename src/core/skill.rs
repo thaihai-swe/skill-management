@@ -1,186 +1,201 @@
-use anyhow::Result;
+use crate::core::source::SourceScope;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct SkillFrontmatter {
-    pub name: Option<String>,
-    pub description: Option<String>,
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SkillMetadata {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
     pub version: Option<String>,
-    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
     pub author: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Default)]
+struct RawFrontmatter {
+    name: Option<String>,
+    description: Option<String>,
+    version: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    author: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Skill {
-    pub id: String,
     pub name: String,
+    pub qualified_id: String,
+    pub display_name: String,
     pub source_alias: String,
-    pub path: PathBuf,
-    pub description: String,
-    pub version: Option<String>,
-    pub tags: Vec<String>,
-    pub author: Option<String>,
+    pub source_scope: SourceScope,
+    pub metadata: SkillMetadata,
+    pub dir_path: PathBuf,
+    pub skill_md_path: PathBuf,
     pub raw_content: String,
+    pub body_content: String,
 }
 
 impl Skill {
-    pub fn parse_from_dir<P: AsRef<Path>>(source_alias: &str, dir_path: P) -> Result<Self> {
-        let dir = dir_path.as_ref();
-        let skill_md_path = dir.join("SKILL.md");
-        let content = if skill_md_path.exists() {
-            fs::read_to_string(&skill_md_path)?
-        } else {
-            String::new()
-        };
+    pub fn from_dir(
+        dir_path: PathBuf,
+        source_alias: &str,
+        source_scope: SourceScope,
+    ) -> Result<Self> {
+        let skill_md_path = dir_path.join("SKILL.md");
+        let raw_content = fs::read_to_string(&skill_md_path)
+            .with_context(|| format!("Failed to read {}", skill_md_path.display()))?;
 
-        let folder_name = dir
+        let folder_name = dir_path
             .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "unnamed-skill".to_string());
+            .and_then(|n| n.to_str())
+            .unwrap_or("unnamed-skill")
+            .to_string();
 
-        let (frontmatter, body) = parse_frontmatter_and_body(&content);
+        let (metadata, body_content) = parse_skill_markdown(&raw_content, &folder_name);
+        let name = metadata.name.clone();
+        let qualified_id = format!("{source_alias}/{name}");
 
-        let name = frontmatter
-            .as_ref()
-            .and_then(|f| f.name.clone())
-            .unwrap_or_else(|| {
-                // Try fallback from first markdown header
-                extract_first_header(&body).unwrap_or(folder_name.clone())
-            });
-
-        let description = frontmatter
-            .as_ref()
-            .and_then(|f| f.description.clone())
-            .unwrap_or_else(|| {
-                extract_first_paragraph(&body)
-                    .unwrap_or_else(|| "No description provided.".to_string())
-            });
-
-        let version = frontmatter.as_ref().and_then(|f| f.version.clone());
-        let tags = frontmatter
-            .as_ref()
-            .and_then(|f| f.tags.clone())
-            .unwrap_or_default();
-        let author = frontmatter.as_ref().and_then(|f| f.author.clone());
-
-        let id = format!("{}/{}", source_alias, folder_name);
-
-        Ok(Skill {
-            id,
-            name,
+        Ok(Self {
+            name: name.clone(),
+            qualified_id,
+            display_name: name,
             source_alias: source_alias.to_string(),
-            path: dir.to_path_buf(),
-            description,
-            version,
-            tags,
-            author,
-            raw_content: content,
+            source_scope,
+            metadata,
+            dir_path,
+            skill_md_path,
+            raw_content,
+            body_content,
         })
     }
 }
 
-fn parse_frontmatter_and_body(content: &str) -> (Option<SkillFrontmatter>, String) {
-    let trimmed = content.trim_start();
-    if let Some(stripped) = trimmed.strip_prefix("---") {
-        if let Some(end_idx) = stripped.find("---") {
-            let yaml_str = &stripped[..end_idx];
-            let body = stripped[end_idx + 3..].trim_start().to_string();
-            if let Ok(fm) = serde_yaml::from_str::<SkillFrontmatter>(yaml_str) {
-                return (Some(fm), body);
-            }
+pub fn parse_skill_markdown(raw: &str, folder_name: &str) -> (SkillMetadata, String) {
+    let normalized = raw.replace("\r\n", "\n");
+    let (frontmatter, body) = split_frontmatter(&normalized);
+
+    let parsed_fm: Option<RawFrontmatter> =
+        frontmatter.and_then(|yaml| serde_yaml::from_str::<RawFrontmatter>(yaml).ok());
+
+    let fallback_desc = extract_fallback_description(&body);
+
+    let metadata = match parsed_fm {
+        Some(fm) => SkillMetadata {
+            name: fm
+                .name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| folder_name.to_string()),
+            description: fm
+                .description
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_desc),
+            version: fm
+                .version
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            tags: fm
+                .tags
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect(),
+            author: fm
+                .author
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        },
+        None => SkillMetadata {
+            name: folder_name.to_string(),
+            description: fallback_desc,
+            version: None,
+            tags: Vec::new(),
+            author: None,
+        },
+    };
+
+    (metadata, body)
+}
+
+fn split_frontmatter(content: &str) -> (Option<&str>, String) {
+    let trimmed_start = content.trim_start_matches('\u{feff}');
+    if !trimmed_start.starts_with("---\n") && trimmed_start != "---" {
+        return (None, content.to_string());
+    }
+
+    let after_open = &trimmed_start[4..];
+    let mut offset = 0usize;
+    for line in after_open.split_inclusive('\n') {
+        let line_no_nl = line.trim_end_matches('\n').trim();
+        if line_no_nl == "---" || line_no_nl == "..." {
+            let yaml = &after_open[..offset];
+            let body = after_open[offset + line.len()..].trim_start_matches('\n');
+            return (Some(yaml), body.to_string());
+        }
+        offset += line.len();
+    }
+
+    if after_open.trim() == "---" || after_open.ends_with("\n---") {
+        if let Some(pos) = after_open.rfind("\n---") {
+            let yaml = &after_open[..pos];
+            return (Some(yaml), String::new());
         }
     }
+
     (None, content.to_string())
 }
 
-fn extract_first_header(content: &str) -> Option<String> {
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') {
-            let clean = trimmed.trim_start_matches('#').trim();
-            if !clean.is_empty() {
-                return Some(clean.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn extract_first_paragraph(content: &str) -> Option<String> {
+fn extract_fallback_description(body: &str) -> String {
+    let mut header: Option<String> = None;
+    let mut paragraph_lines: Vec<String> = Vec::new();
     let mut in_paragraph = false;
-    let mut paragraph_lines = Vec::new();
 
-    for line in content.lines() {
+    for line in body.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with('#') {
+        if trimmed.is_empty() {
             if in_paragraph {
                 break;
             }
             continue;
         }
-
-        if trimmed.is_empty() {
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            if header.is_none() && !in_paragraph {
+                let h = rest.trim();
+                if !h.is_empty() {
+                    header = Some(h.to_string());
+                }
+                continue;
+            } else if in_paragraph {
+                break;
+            }
+        }
+        if trimmed.starts_with('#') || trimmed.starts_with("```") {
             if in_paragraph {
                 break;
             }
-        } else {
-            in_paragraph = true;
-            paragraph_lines.push(trimmed);
+            continue;
         }
+        in_paragraph = true;
+        paragraph_lines.push(trimmed.to_string());
     }
 
-    if !paragraph_lines.is_empty() {
-        Some(paragraph_lines.join(" "))
-    } else {
-        None
+    let paragraph = paragraph_lines.join(" ");
+    match (header, paragraph.is_empty()) {
+        (Some(h), false) => format!("{h}: {paragraph}"),
+        (Some(h), true) => h,
+        (None, false) => paragraph,
+        (None, true) => String::new(),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_frontmatter_parsing() {
-        let raw = r#"---
-name: my-cool-skill
-description: Does awesome things
-version: 1.0.0
-tags: [test, skill]
-author: alice
----
-# Content Header
-Body content here.
-"#;
-        let (fm, body) = parse_frontmatter_and_body(raw);
-        assert!(fm.is_some());
-        let fm = fm.unwrap();
-        assert_eq!(fm.name.unwrap(), "my-cool-skill");
-        assert_eq!(fm.description.unwrap(), "Does awesome things");
-        assert_eq!(fm.version.unwrap(), "1.0.0");
-        assert_eq!(fm.tags.unwrap(), vec!["test", "skill"]);
-        assert_eq!(fm.author.unwrap(), "alice");
-        assert!(body.contains("Body content here."));
-    }
-
-    #[test]
-    fn test_markdown_fallback() {
-        let raw = r#"# Fallback Title
-This is the first paragraph of the description.
-
-This is the second paragraph.
-"#;
-        let (fm, body) = parse_frontmatter_and_body(raw);
-        assert!(fm.is_none());
-        assert_eq!(
-            extract_first_header(&body),
-            Some("Fallback Title".to_string())
-        );
-        assert_eq!(
-            extract_first_paragraph(&body),
-            Some("This is the first paragraph of the description.".to_string())
-        );
-    }
+pub fn is_skill_dir(path: &Path) -> bool {
+    path.is_dir() && path.join("SKILL.md").is_file()
 }

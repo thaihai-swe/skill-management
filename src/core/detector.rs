@@ -1,127 +1,144 @@
+use crate::config::{AgentConfig, Config, PackagingMode, Scope};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::schema::AgentConfig;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DetectedAgent {
+#[derive(Debug, Clone)]
+pub struct AgentPresence {
     pub id: String,
     pub display_name: String,
-    pub marker_path: PathBuf,
+    pub enabled: bool,
+    pub detected: bool,
+    pub global_dir: PathBuf,
+    pub project_dir: PathBuf,
 }
 
-/// Checks if a specific agent has active configuration or workspace directories in the given project.
-pub fn is_agent_detected(
-    project_dir: &Path,
-    agent_id: &str,
-    agent_cfg: &AgentConfig,
-) -> Option<PathBuf> {
-    // 1. Direct configured project directory
-    let direct_path = project_dir.join(&agent_cfg.project_dir);
-    if direct_path.exists() {
-        return Some(direct_path);
+#[derive(Debug, Clone)]
+pub struct DiscoveredDiskEntry {
+    pub agent_id: String,
+    pub scope: Scope,
+    pub skill_name: String,
+    pub path: PathBuf,
+    pub is_symlink: bool,
+    pub broken_symlink: bool,
+    pub symlink_target: Option<PathBuf>,
+}
+
+pub fn detect_agents(config: &Config, project_root: &Path) -> BTreeMap<String, AgentPresence> {
+    let mut map = BTreeMap::new();
+    for (id, agent) in &config.agents {
+        let global_dir = agent.target_dir(&Scope::Global);
+        let project_dir = agent.target_dir(&Scope::Project(project_root.to_path_buf()));
+        let detected = agent.detect_presence(project_root);
+        map.insert(
+            id.clone(),
+            AgentPresence {
+                id: id.clone(),
+                display_name: agent.display_name.clone(),
+                enabled: agent.enabled,
+                detected,
+                global_dir,
+                project_dir,
+            },
+        );
+    }
+    map
+}
+
+pub fn scan_agent_directories(config: &Config, project_root: &Path) -> Vec<DiscoveredDiskEntry> {
+    let mut entries = Vec::new();
+    let scopes = [Scope::Global, Scope::Project(project_root.to_path_buf())];
+
+    for (agent_id, agent) in &config.agents {
+        for scope in &scopes {
+            let dir = agent.target_dir(scope);
+            if !dir.is_dir() {
+                continue;
+            }
+            let Ok(read_dir) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for item in read_dir.flatten() {
+                let path = item.path();
+                if let Some(entry) = inspect_entry(agent_id, agent, scope, &path) {
+                    entries.push(entry);
+                }
+            }
+        }
     }
 
-    // 2. Common agent root directories or marker files
-    let markers: &[&str] = match agent_id {
-        "cursor" => &[".cursor", ".cursorrules", ".cursor/rules"],
-        "claude-code" => &[".claude", "CLAUDE.md", ".claude/skills"],
-        "gemini-cli" => &[".agent", ".gemini", ".agent/skills"],
-        "universal-agent" => &[".agents", ".agents/skills"],
-        _ => &[],
+    entries
+}
+
+fn inspect_entry(
+    agent_id: &str,
+    agent: &AgentConfig,
+    scope: &Scope,
+    path: &Path,
+) -> Option<DiscoveredDiskEntry> {
+    let file_name = path.file_name()?.to_str()?;
+    if file_name.starts_with('.') {
+        return None;
+    }
+
+    let sym_meta = fs::symlink_metadata(path).ok()?;
+    let is_symlink = sym_meta.file_type().is_symlink();
+    let symlink_target = if is_symlink {
+        fs::read_link(path).ok()
+    } else {
+        None
+    };
+    let broken_symlink = is_symlink && !path.exists();
+
+    let skill_name = match agent.packaging {
+        PackagingMode::Directory => {
+            if !broken_symlink && !path.is_dir() {
+                return None;
+            }
+            if !broken_symlink && !path.join("SKILL.md").is_file() {
+                return None;
+            }
+            file_name.to_string()
+        }
+        PackagingMode::File => {
+            if !broken_symlink && !path.is_file() {
+                return None;
+            }
+            extract_skill_name_from_template(&agent.target_file, file_name)?
+        }
     };
 
-    for marker in markers {
-        let p = project_dir.join(marker);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-
-    None
+    Some(DiscoveredDiskEntry {
+        agent_id: agent_id.to_string(),
+        scope: scope.clone(),
+        skill_name,
+        path: path.to_path_buf(),
+        is_symlink,
+        broken_symlink,
+        symlink_target,
+    })
 }
 
-/// Scans the project directory against configured agents and returns all detected agents.
-pub fn detect_agents_in_project(
-    project_dir: &Path,
-    agents: &BTreeMap<String, AgentConfig>,
-) -> Vec<DetectedAgent> {
-    let mut detected = Vec::new();
-
-    for (id, cfg) in agents {
-        if !cfg.enabled {
-            continue;
+fn extract_skill_name_from_template(template: &str, file_name: &str) -> Option<String> {
+    if let Some((prefix, suffix)) = template.split_once("{skill_name}") {
+        if file_name.starts_with(prefix) && file_name.ends_with(suffix) {
+            let start = prefix.len();
+            let end = file_name.len().saturating_sub(suffix.len());
+            if start < end {
+                return Some(file_name[start..end].to_string());
+            }
         }
-        if let Some(marker_path) = is_agent_detected(project_dir, id, cfg) {
-            detected.push(DetectedAgent {
-                id: id.clone(),
-                display_name: cfg.display_name.clone(),
-                marker_path,
-            });
-        }
+        None
+    } else if file_name == template {
+        Some(file_name.to_string())
+    } else {
+        None
     }
-
-    detected
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn test_detect_agents() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "asm_test_detector_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(temp_dir.join(".cursor")).unwrap();
-        fs::create_dir_all(temp_dir.join(".claude").join("skills")).unwrap();
-
-        let mut agents = BTreeMap::new();
-        agents.insert(
-            "cursor".to_string(),
-            AgentConfig {
-                display_name: "Cursor".to_string(),
-                enabled: true,
-                global_dir: "~/.cursor/rules".to_string(),
-                project_dir: ".cursor/rules".to_string(),
-                packaging: crate::config::schema::PackagingStrategy::File,
-                target_file: "{skill_name}.mdc".to_string(),
-            },
-        );
-        agents.insert(
-            "claude-code".to_string(),
-            AgentConfig {
-                display_name: "Claude Code".to_string(),
-                enabled: true,
-                global_dir: "~/.claude/skills".to_string(),
-                project_dir: ".claude/skills".to_string(),
-                packaging: crate::config::schema::PackagingStrategy::Directory,
-                target_file: "SKILL.md".to_string(),
-            },
-        );
-        agents.insert(
-            "gemini-cli".to_string(),
-            AgentConfig {
-                display_name: "Gemini CLI".to_string(),
-                enabled: true,
-                global_dir: "~/.gemini/skills".to_string(),
-                project_dir: ".agent/skills".to_string(),
-                packaging: crate::config::schema::PackagingStrategy::Directory,
-                target_file: "SKILL.md".to_string(),
-            },
-        );
-
-        let detected = detect_agents_in_project(&temp_dir, &agents);
-        assert_eq!(detected.len(), 2);
-        assert!(detected.iter().any(|d| d.id == "cursor"));
-        assert!(detected.iter().any(|d| d.id == "claude-code"));
-        assert!(!detected.iter().any(|d| d.id == "gemini-cli"));
-
-        let _ = fs::remove_dir_all(temp_dir);
+pub fn is_broken_link(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_symlink() && !path.exists(),
+        Err(_) => false,
     }
 }

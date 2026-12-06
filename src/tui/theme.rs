@@ -1,84 +1,127 @@
-use ratatui::{
-    style::{Color, Modifier, Style},
-    text::Span,
-    widgets::BorderType,
-};
+use ratatui::style::{Color, Modifier, Style};
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct Theme {
-    pub border_type: BorderType,
-    pub border_normal: Color,
-    pub border_focused: Color,
+pub const THEME_NAMES: &[&str] = &["default", "catppuccin", "nord", "light"];
 
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub name: &'static str,
     pub accent: Color,
-    pub highlight: Color,
     pub success: Color,
+    pub warning: Color,
     pub danger: Color,
     pub muted: Color,
-    pub text_bright: Color,
-    pub text_dim: Color,
-    pub cursor_bg: Color,
+    pub text: Color,
+    pub surface: Color,
+    pub header_bg: Color,
+    pub selected_bg: Color,
 }
 
-impl Default for Theme {
-    fn default() -> Self {
-        Self {
-            border_type: BorderType::Rounded,
-            border_normal: Color::DarkGray,
-            border_focused: Color::Cyan,
-
-            accent: Color::Cyan,
-            highlight: Color::Yellow,
-            success: Color::Green,
-            danger: Color::Red,
-            muted: Color::DarkGray,
-            text_bright: Color::White,
-            text_dim: Color::Rgb(140, 145, 165),
-            cursor_bg: Color::Rgb(35, 42, 58),
+impl ThemePalette {
+    pub fn from_name(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "catppuccin" => Self {
+                name: "catppuccin",
+                accent: Color::Rgb(137, 180, 250),
+                success: Color::Rgb(166, 227, 161),
+                warning: Color::Rgb(249, 226, 175),
+                danger: Color::Rgb(243, 139, 168),
+                muted: Color::Rgb(127, 132, 156),
+                text: Color::Rgb(205, 214, 244),
+                surface: Color::Rgb(30, 30, 46),
+                header_bg: Color::Rgb(24, 24, 37),
+                selected_bg: Color::Rgb(49, 50, 68),
+            },
+            "nord" => Self {
+                name: "nord",
+                accent: Color::Rgb(136, 192, 208),
+                success: Color::Rgb(163, 190, 140),
+                warning: Color::Rgb(235, 203, 139),
+                danger: Color::Rgb(191, 97, 106),
+                muted: Color::Rgb(129, 161, 193),
+                text: Color::Rgb(236, 239, 244),
+                surface: Color::Rgb(46, 52, 64),
+                header_bg: Color::Rgb(59, 66, 82),
+                selected_bg: Color::Rgb(67, 76, 94),
+            },
+            "light" => Self {
+                name: "light",
+                accent: Color::Blue,
+                success: Color::Green,
+                warning: Color::Rgb(180, 110, 0),
+                danger: Color::Red,
+                muted: Color::DarkGray,
+                text: Color::Black,
+                surface: Color::Rgb(242, 244, 248),
+                header_bg: Color::Rgb(225, 230, 240),
+                selected_bg: Color::Rgb(200, 218, 245),
+            },
+            _ => Self {
+                name: "default",
+                accent: Color::Cyan,
+                success: Color::Green,
+                warning: Color::Yellow,
+                danger: Color::Red,
+                muted: Color::DarkGray,
+                text: Color::White,
+                surface: Color::Rgb(28, 32, 42),
+                header_bg: Color::Rgb(24, 28, 38),
+                selected_bg: Color::Rgb(42, 54, 78),
+            },
         }
     }
-}
 
-impl Theme {
-    /// Creates a high-contrast styled keycap: e.g. [ Key ]
-    pub fn keycap(key: &str, bg: Color) -> Span<'static> {
-        Span::styled(
-            format!(" {} ", key),
-            Style::default()
-                .fg(Color::Black)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        )
+    pub fn border_active(&self) -> Style {
+        Style::default().fg(self.accent)
     }
 
-    /// Creates label text following a keycap
-    pub fn keycap_label(label: &str) -> Span<'static> {
-        Span::styled(format!(" {}  ", label), Style::default().fg(Color::White))
+    pub fn border_inactive(&self) -> Style {
+        Style::default().fg(self.muted)
     }
 
-    /// Renders a full keycap pill: [ Key ] Label
-    pub fn pill(key: &str, label: &str, color: Color) -> Vec<Span<'static>> {
-        vec![Self::keycap(key, color), Self::keycap_label(label)]
+    pub fn title_active(&self) -> Style {
+        Style::default()
+            .fg(self.accent)
+            .add_modifier(Modifier::BOLD)
     }
 
-    pub fn pill_primary(key: &str, label: &str) -> Vec<Span<'static>> {
-        Self::pill(key, label, Color::Cyan)
+    pub fn title_inactive(&self) -> Style {
+        Style::default().fg(self.muted)
     }
 
-    pub fn pill_warning(key: &str, label: &str) -> Vec<Span<'static>> {
-        Self::pill(key, label, Color::Yellow)
+    pub fn selected_row(&self) -> Style {
+        Style::default()
+            .bg(self.selected_bg)
+            .fg(self.text)
+            .add_modifier(Modifier::BOLD)
     }
 
-    pub fn pill_success(key: &str, label: &str) -> Vec<Span<'static>> {
-        Self::pill(key, label, Color::Green)
+    pub fn header_bar(&self) -> Style {
+        Style::default().bg(self.header_bg).fg(self.text)
     }
 
-    pub fn pill_danger(key: &str, label: &str) -> Vec<Span<'static>> {
-        Self::pill(key, label, Color::Red)
+    pub fn badge_global(&self) -> Style {
+        Style::default()
+            .fg(self.accent)
+            .add_modifier(Modifier::BOLD)
     }
 
-    pub fn pill_muted(key: &str, label: &str) -> Vec<Span<'static>> {
-        Self::pill(key, label, Color::DarkGray)
+    pub fn badge_project(&self) -> Style {
+        Style::default()
+            .fg(self.success)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn badge_disabled(&self) -> Style {
+        Style::default().fg(self.warning)
+    }
+
+    pub fn badge_broken(&self) -> Style {
+        Style::default()
+            .fg(self.danger)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn muted(&self) -> Style {
+        Style::default().fg(self.muted)
     }
 }
