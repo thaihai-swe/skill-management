@@ -21,6 +21,8 @@ pub struct DeploymentRecord {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hash: Option<String>,
     pub deployed_at: DateTime<Utc>,
 }
 

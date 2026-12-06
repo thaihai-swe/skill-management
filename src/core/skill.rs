@@ -199,3 +199,78 @@ fn extract_fallback_description(body: &str) -> String {
 pub fn is_skill_dir(path: &Path) -> bool {
     path.is_dir() && path.join("SKILL.md").is_file()
 }
+
+/// Validation report for a `SKILL.md` package.
+#[derive(Debug, Clone)]
+pub struct SkillLintReport {
+    pub name: String,
+    pub has_frontmatter: bool,
+    pub approx_tokens: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Create a new skill directory with a template `SKILL.md`.
+pub fn scaffold_skill(parent_dir: &Path, name: &str) -> Result<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+        anyhow::bail!("Invalid skill name '{name}'");
+    }
+    let skill_dir = parent_dir.join(trimmed);
+    let skill_md = skill_dir.join("SKILL.md");
+    if skill_md.exists() {
+        anyhow::bail!("Skill already exists at {}", skill_md.display());
+    }
+    fs::create_dir_all(&skill_dir)
+        .with_context(|| format!("Failed to create directory {}", skill_dir.display()))?;
+    let template = format!(
+        "---\nname: \"{trimmed}\"\ndescription: \"Describe what {trimmed} helps the agent accomplish\"\nversion: \"0.1.0\"\ntags: [\"workflow\"]\nauthor: \"\"\n---\n# {trimmed}\n\nExplain when and how the AI coding agent should apply this skill.\n\n## Guidelines\n- Be concise and actionable.\n"
+    );
+    fs::write(&skill_md, template)
+        .with_context(|| format!("Failed to write {}", skill_md.display()))?;
+    Ok(skill_dir)
+}
+
+/// Lint a skill directory for frontmatter completeness and prompt size.
+pub fn lint_skill(dir_path: &Path) -> Result<SkillLintReport> {
+    let skill_md = dir_path.join("SKILL.md");
+    let raw = fs::read_to_string(&skill_md)
+        .with_context(|| format!("Failed to read {}", skill_md.display()))?;
+    let normalized = raw.replace("\r\n", "\n");
+    let (fm, _body) = split_frontmatter(&normalized);
+    let has_frontmatter = fm.is_some();
+
+    let folder_name = dir_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unnamed");
+    let (meta, body) = parse_skill_markdown(&raw, folder_name);
+
+    let word_count = raw.split_whitespace().count();
+    let approx_tokens = ((word_count as f64) * 1.3).ceil() as usize;
+
+    let mut warnings = Vec::new();
+    if !has_frontmatter {
+        warnings.push("Missing YAML frontmatter block (`---`).".to_string());
+    }
+    if meta.description.trim().is_empty() {
+        warnings.push("Description is empty.".to_string());
+    }
+    if meta.tags.is_empty() {
+        warnings.push("No `tags` defined (recommended for stack matching & search).".to_string());
+    }
+    if body.trim().is_empty() {
+        warnings.push("Markdown body is empty.".to_string());
+    }
+    if approx_tokens > 4000 {
+        warnings.push(format!(
+            "Large skill (~{approx_tokens} tokens); consider splitting to save context."
+        ));
+    }
+
+    Ok(SkillLintReport {
+        name: meta.name,
+        has_frontmatter,
+        approx_tokens,
+        warnings,
+    })
+}

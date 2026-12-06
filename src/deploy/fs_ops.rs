@@ -1,4 +1,5 @@
 use crate::config::{DeploymentMode, PackagingMode};
+use crate::deploy::formatter::format_skill_content;
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -102,8 +103,12 @@ pub fn copy_entry(source: &Path, target: &Path, packaging: PackagingMode) -> Res
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(source, target).with_context(|| {
-                format!("Failed to copy {} to {}", source.display(), target.display())
+            let raw = fs::read_to_string(source).with_context(|| {
+                format!("Failed to read {} for copy", source.display())
+            })?;
+            let formatted = format_skill_content(&raw, target);
+            fs::write(target, formatted).with_context(|| {
+                format!("Failed to write {} to {}", source.display(), target.display())
             })?;
             Ok(())
         }
@@ -235,4 +240,49 @@ pub fn backup_existing(existing: &Path, backup_root: &Path, agent_id: &str) -> R
     let dest = backup_root.join(format!("{stamp}_{agent_id}_{name}"));
     move_entry(existing, &dest)?;
     Ok(dest)
+}
+
+/// Deterministic FNV-1a 64-bit fingerprint of a skill directory (or single file) for drift detection.
+pub fn compute_fingerprint(path: &Path) -> Result<String> {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let prime: u64 = 0x100000001b3;
+
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(prime);
+        }
+    };
+
+    if path.is_file() {
+        let data = fs::read(path)?;
+        feed(&data);
+        return Ok(format!("{hash:016x}"));
+    }
+
+    let mut files: Vec<PathBuf> = WalkDir::new(path)
+        .into_iter()
+        .filter_entry(|e| {
+            e.path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|name| name != ".git")
+        })
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.path().to_path_buf())
+        .collect();
+    files.sort();
+
+    for file in files {
+        let rel = file.strip_prefix(path).unwrap_or(&file);
+        feed(rel.to_string_lossy().as_bytes());
+        feed(&[0]);
+        if let Ok(data) = fs::read(&file) {
+            feed(&data);
+        }
+        feed(&[0xff]);
+    }
+
+    Ok(format!("{hash:016x}"))
 }

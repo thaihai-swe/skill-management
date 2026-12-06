@@ -1,8 +1,8 @@
 use crate::config::{Config, DeploymentMode, PackagingMode, Scope};
-use crate::core::{is_broken_link, scan_agent_directories, Catalog, Skill};
+use crate::core::{is_broken_link, scan_agent_directories, Catalog, DiscoveredDiskEntry, Skill};
 use crate::deploy::fs_ops::{
-    backup_existing, deploy_to_target, is_symlink_pointing_to, move_entry, path_occupied,
-    remove_target_entry, LinkOutcome,
+    backup_existing, compute_fingerprint, deploy_to_target, is_symlink_pointing_to, move_entry,
+    path_occupied, remove_target_entry, LinkOutcome,
 };
 use crate::deploy::manifest::{vault_entry_path, DeploymentRecord, DeploymentStore};
 use crate::paths::AppPaths;
@@ -273,6 +273,7 @@ pub fn deploy_skills(
                 LinkOutcome::Symlink | LinkOutcome::Junction => mode,
             };
 
+            let source_hash = compute_fingerprint(&skill.dir_path).ok();
             let record = DeploymentRecord {
                 skill_id: skill.qualified_id.clone(),
                 skill_name: skill.name.clone(),
@@ -285,6 +286,7 @@ pub fn deploy_skills(
                 target_path,
                 enabled: true,
                 vault_path: None,
+                source_hash,
                 deployed_at: Utc::now(),
             };
 
@@ -736,4 +738,177 @@ fn save_scope_manifest(paths: &AppPaths, store: &DeploymentStore, scope: &Scope)
         Scope::Global => store.save_global(paths),
         Scope::Project(root) => store.save_project(paths, root),
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct CopyDrift {
+    pub skill_id: String,
+    pub skill_name: String,
+    pub agent_id: String,
+    pub scope: Scope,
+    pub target_path: PathBuf,
+    pub source_dir: PathBuf,
+}
+
+/// Detect `Copy`-mode deployments whose upstream source directory has changed since deployment.
+pub fn find_drifted_copies(store: &DeploymentStore) -> Vec<CopyDrift> {
+    let mut drifted = Vec::new();
+    for rec in store.all_records() {
+        if !rec.enabled || rec.mode != DeploymentMode::Copy {
+            continue;
+        }
+        let Some(recorded_hash) = &rec.source_hash else {
+            continue;
+        };
+        if !rec.source_dir.exists() {
+            continue;
+        }
+        if let Ok(current_hash) = compute_fingerprint(&rec.source_dir) {
+            if &current_hash != recorded_hash {
+                drifted.push(CopyDrift {
+                    skill_id: rec.skill_id.clone(),
+                    skill_name: rec.skill_name.clone(),
+                    agent_id: rec.agent_id.clone(),
+                    scope: rec.scope.clone(),
+                    target_path: rec.target_path.clone(),
+                    source_dir: rec.source_dir.clone(),
+                });
+            }
+        }
+    }
+    drifted
+}
+
+/// Re-copy drifted `Copy`-mode deployments from their upstream source directories.
+pub fn sync_drifted_copies(
+    paths: &AppPaths,
+    store: &mut DeploymentStore,
+    skill_filter: Option<&str>,
+) -> Result<usize> {
+    let mut synced = 0usize;
+    let mut touched_global = false;
+    let mut touched_project = false;
+
+    for rec in store
+        .global
+        .deployments
+        .iter_mut()
+        .chain(store.project.deployments.iter_mut())
+    {
+        if !rec.enabled || rec.mode != DeploymentMode::Copy {
+            continue;
+        }
+        if let Some(filter) = skill_filter {
+            if rec.skill_id != filter && rec.skill_name != filter {
+                continue;
+            }
+        }
+        let Some(recorded_hash) = &rec.source_hash else {
+            continue;
+        };
+        if !rec.source_dir.exists() {
+            continue;
+        }
+        let current_hash = compute_fingerprint(&rec.source_dir)?;
+        if &current_hash != recorded_hash {
+            if path_occupied(&rec.target_path) {
+                remove_target_entry(&rec.target_path)?;
+            }
+            deploy_to_target(
+                &rec.source_dir,
+                &rec.target_path,
+                DeploymentMode::Copy,
+                rec.packaging,
+            )?;
+            rec.source_hash = Some(current_hash);
+            rec.deployed_at = Utc::now();
+            synced += 1;
+            match rec.scope {
+                Scope::Global => touched_global = true,
+                Scope::Project(_) => touched_project = true,
+            }
+        }
+    }
+
+    if touched_global {
+        store.save_global(paths)?;
+    }
+    if touched_project {
+        let root = store.project_root.clone();
+        store.save_project(paths, &root)?;
+    }
+    Ok(synced)
+}
+
+/// Find unmanaged skills on disk that are not yet tracked in `store`.
+pub fn find_unmanaged_disk_skills(
+    config: &Config,
+    store: &DeploymentStore,
+    project_root: &Path,
+) -> Vec<DiscoveredDiskEntry> {
+    scan_agent_directories(config, project_root)
+        .into_iter()
+        .filter(|d| !d.broken_symlink && !store.all_records().any(|r| r.target_path == d.path))
+        .collect()
+}
+
+/// Adopt an unmanaged skill on disk into `dest_source_dir/<skill_name>` and replace it with a managed symlink.
+pub fn adopt_unmanaged_skill(
+    paths: &AppPaths,
+    config: &Config,
+    store: &mut DeploymentStore,
+    entry: &DiscoveredDiskEntry,
+    source_alias: &str,
+    dest_source_dir: &Path,
+) -> Result<DeploymentRecord> {
+    let agent = config
+        .agents
+        .get(&entry.agent_id)
+        .with_context(|| format!("Unknown agent '{}'", entry.agent_id))?;
+
+    let target_skill_dir = dest_source_dir.join(&entry.skill_name);
+    if target_skill_dir.exists() {
+        bail!(
+            "Destination skill already exists in source: {}",
+            target_skill_dir.display()
+        );
+    }
+
+    std::fs::create_dir_all(&target_skill_dir)?;
+    match agent.packaging {
+        PackagingMode::Directory => {
+            crate::deploy::fs_ops::copy_dir_recursive(&entry.path, &target_skill_dir)?;
+        }
+        PackagingMode::File => {
+            std::fs::copy(&entry.path, target_skill_dir.join("SKILL.md"))?;
+        }
+    }
+
+    remove_target_entry(&entry.path)?;
+    let _ = deploy_to_target(
+        &target_skill_dir,
+        &entry.path,
+        DeploymentMode::Symlink,
+        agent.packaging,
+    )?;
+
+    let source_hash = compute_fingerprint(&target_skill_dir).ok();
+    let record = DeploymentRecord {
+        skill_id: format!("{source_alias}/{}", entry.skill_name),
+        skill_name: entry.skill_name.clone(),
+        source_alias: source_alias.to_string(),
+        source_dir: target_skill_dir,
+        agent_id: entry.agent_id.clone(),
+        scope: entry.scope.clone(),
+        mode: DeploymentMode::Symlink,
+        packaging: agent.packaging,
+        target_path: entry.path.clone(),
+        enabled: true,
+        vault_path: None,
+        source_hash,
+        deployed_at: Utc::now(),
+    };
+    store.upsert(record.clone());
+    save_scope_manifest(paths, store, &entry.scope)?;
+    Ok(record)
 }

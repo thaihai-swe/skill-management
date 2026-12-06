@@ -1,5 +1,7 @@
 pub mod footer;
 pub mod header;
-pub mod preview_pane;
-pub mod skills_table;
-pub mod sources_pane;
+pub mod health_tab;
+pub mod profiles_tab;
+pub mod settings_tab;
+pub mod skills_tab;
+pub mod sources_tab;

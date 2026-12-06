@@ -23,7 +23,7 @@ pub fn default_config() -> Config {
         "claude-code".to_string(),
         AgentConfig {
             display_name: "Claude Code".to_string(),
-            enabled: true,
+            enabled: false,
             global_dir: "~/.claude/skills".to_string(),
             project_dir: ".claude/skills".to_string(),
             packaging: PackagingMode::Directory,
@@ -35,7 +35,7 @@ pub fn default_config() -> Config {
         "cursor".to_string(),
         AgentConfig {
             display_name: "Cursor".to_string(),
-            enabled: true,
+            enabled: false,
             global_dir: "~/.cursor/rules".to_string(),
             project_dir: ".cursor/rules".to_string(),
             packaging: PackagingMode::File,
@@ -47,7 +47,7 @@ pub fn default_config() -> Config {
         "gemini-cli".to_string(),
         AgentConfig {
             display_name: "Gemini CLI / Antigravity".to_string(),
-            enabled: true,
+            enabled: false,
             global_dir: "~/.gemini/antigravity-cli/skills".to_string(),
             project_dir: ".agent/skills".to_string(),
             packaging: PackagingMode::Directory,

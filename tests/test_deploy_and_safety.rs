@@ -296,3 +296,75 @@ fn broken_symlink_detection_and_auto_healing_and_migration() {
         assert!(broken_path.join("SKILL.md").exists());
     }
 }
+
+#[test]
+fn copy_drift_detection_sync_mdc_formatting_and_adopt() {
+    use asm::deploy::{
+        adopt_unmanaged_skill, find_drifted_copies, find_unmanaged_disk_skills,
+        sync_drifted_copies,
+    };
+
+    let (tmp, paths, _reg, catalog) = setup_env();
+    let cfg = load_or_init(&paths).unwrap();
+    let mut store = DeploymentStore::load(&paths).unwrap();
+    let skill = catalog.resolve("git-commit").unwrap();
+    let project_scope = Scope::Project(paths.project_root.clone());
+
+    // Deploy in Copy mode to cursor (.mdc formatting) & claude-code
+    deploy_skills(
+        &paths,
+        &cfg,
+        &mut store,
+        &[skill],
+        DeploymentMode::Copy,
+        &project_scope,
+        &["cursor".to_string(), "claude-code".to_string()],
+        ConflictPolicy::Abort,
+    )
+    .unwrap();
+
+    let mdc_content =
+        fs::read_to_string(paths.project_root.join(".cursor/rules/git-commit.mdc")).unwrap();
+    assert!(mdc_content.contains("alwaysApply: false"));
+    assert!(find_drifted_copies(&store).is_empty());
+
+    // Modify upstream source -> drift detected
+    fs::write(
+        skill.dir_path.join("helper.txt"),
+        "updated upstream asset",
+    )
+    .unwrap();
+    let drifted = find_drifted_copies(&store);
+    assert_eq!(drifted.len(), 2);
+
+    let synced = sync_drifted_copies(&paths, &mut store, None).unwrap();
+    assert_eq!(synced, 2);
+    assert!(find_drifted_copies(&store).is_empty());
+    assert_eq!(
+        fs::read_to_string(paths.project_root.join(".claude/skills/git-commit/helper.txt")).unwrap(),
+        "updated upstream asset"
+    );
+
+    // Create unmanaged skill and adopt it
+    let unmanaged_dir = paths.project_root.join(".claude/skills/manual-skill");
+    fs::create_dir_all(&unmanaged_dir).unwrap();
+    fs::write(unmanaged_dir.join("SKILL.md"), "# Manual\nHandcrafted").unwrap();
+
+    let unmanaged = find_unmanaged_disk_skills(&cfg, &store, &paths.project_root);
+    assert_eq!(unmanaged.len(), 1);
+    assert_eq!(unmanaged[0].skill_name, "manual-skill");
+
+    let adopt_root = tmp.path().join("adopted");
+    let rec = adopt_unmanaged_skill(
+        &paths,
+        &cfg,
+        &mut store,
+        &unmanaged[0],
+        "adopted",
+        &adopt_root,
+    )
+    .unwrap();
+    assert_eq!(rec.skill_name, "manual-skill");
+    assert!(adopt_root.join("manual-skill/SKILL.md").exists());
+    assert!(find_unmanaged_disk_skills(&cfg, &store, &paths.project_root).is_empty());
+}

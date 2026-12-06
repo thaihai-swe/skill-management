@@ -10,6 +10,7 @@ use std::collections::HashMap;
 pub enum StatusFilter {
     #[default]
     All,
+    Recommended,
     DeployedGlobal,
     DeployedProject,
     Unused,
@@ -20,6 +21,7 @@ impl StatusFilter {
     pub fn label(&self) -> &'static str {
         match self {
             StatusFilter::All => "All",
+            StatusFilter::Recommended => "Recommended",
             StatusFilter::DeployedGlobal => "Global",
             StatusFilter::DeployedProject => "Project",
             StatusFilter::Unused => "Unused",
@@ -29,7 +31,8 @@ impl StatusFilter {
 
     pub fn next(self) -> Self {
         match self {
-            StatusFilter::All => StatusFilter::DeployedGlobal,
+            StatusFilter::All => StatusFilter::Recommended,
+            StatusFilter::Recommended => StatusFilter::DeployedGlobal,
             StatusFilter::DeployedGlobal => StatusFilter::DeployedProject,
             StatusFilter::DeployedProject => StatusFilter::Unused,
             StatusFilter::Unused => StatusFilter::Disabled,

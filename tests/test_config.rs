@@ -19,6 +19,10 @@ fn first_run_creates_default_config_with_all_agents() {
     assert!(cfg.agents.contains_key("cursor"));
     assert!(cfg.agents.contains_key("gemini-cli"));
     assert!(cfg.agents.contains_key("custom-agent"));
+    assert!(cfg.agents["universal-agent"].enabled);
+    assert!(!cfg.agents["claude-code"].enabled);
+    assert!(!cfg.agents["cursor"].enabled);
+    assert!(!cfg.agents["gemini-cli"].enabled);
     assert!(!cfg.agents["custom-agent"].enabled);
 }
 

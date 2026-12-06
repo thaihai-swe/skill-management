@@ -142,3 +142,35 @@ pub fn is_broken_link(path: &Path) -> bool {
         Err(_) => false,
     }
 }
+
+/// Infer project technology tags from marker files in `project_root`.
+pub fn detect_project_tags(project_root: &Path) -> Vec<String> {
+    let mut tags = Vec::new();
+    if project_root.join("Cargo.toml").is_file() {
+        tags.push("rust".to_string());
+    }
+    if project_root.join("package.json").is_file() {
+        tags.push("javascript".to_string());
+        tags.push("node".to_string());
+        if project_root.join("tsconfig.json").is_file() {
+            tags.push("typescript".to_string());
+        }
+    }
+    if project_root.join("pyproject.toml").is_file()
+        || project_root.join("requirements.txt").is_file()
+    {
+        tags.push("python".to_string());
+    }
+    if project_root.join("go.mod").is_file() {
+        tags.push("go".to_string());
+    }
+    if project_root.join("Dockerfile").is_file()
+        || project_root.join("docker-compose.yml").is_file()
+    {
+        tags.push("docker".to_string());
+    }
+    if project_root.join(".git").exists() {
+        tags.push("git".to_string());
+    }
+    tags
+}

@@ -10,12 +10,38 @@ pub enum ActiveModal {
     None,
     Help,
     Details,
+    SkillMenu(SkillMenuModal),
     AddSource(AddSourceModal),
     Deploy(DeployModal),
     Migrate(MigrateModal),
     DirBrowser(DirBrowserModal),
     Confirm(ConfirmModal),
     Conflict(ConflictModal),
+    NewProfile(NewProfileModal),
+}
+
+#[derive(Debug, Clone)]
+pub struct SkillMenuModal {
+    pub skill_ids: Vec<String>,
+    pub title: String,
+    pub cursor: usize, // 0=Deploy, 1=Enable/Disable, 2=Migrate, 3=Details, 4=Remove
+}
+
+impl SkillMenuModal {
+    pub const ITEMS: [&'static str; 5] = [
+        "Deploy / Install to Agents",
+        "Toggle Enable / Disable",
+        "Migrate Scope (Global <-> Project)",
+        "Inspect Details & File Paths",
+        "Remove / Undeploy",
+    ];
+}
+
+#[derive(Debug, Clone)]
+pub struct NewProfileModal {
+    pub name: String,
+    pub skill_ids: Vec<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,25 +73,25 @@ impl AddSourceModal {
             alias: String::new(),
             uri: String::new(),
             scope: SourceScope::Global,
-            field: AddSourceField::Alias,
+            field: AddSourceField::Uri,
             error: None,
         }
     }
 
     pub fn next_field(&mut self) {
         self.field = match self.field {
-            AddSourceField::Alias => AddSourceField::Uri,
-            AddSourceField::Uri => AddSourceField::Scope,
+            AddSourceField::Uri => AddSourceField::Alias,
+            AddSourceField::Alias => AddSourceField::Scope,
             AddSourceField::Scope => AddSourceField::Submit,
-            AddSourceField::Submit => AddSourceField::Alias,
+            AddSourceField::Submit => AddSourceField::Uri,
         };
     }
 
     pub fn prev_field(&mut self) {
         self.field = match self.field {
-            AddSourceField::Alias => AddSourceField::Submit,
-            AddSourceField::Uri => AddSourceField::Alias,
-            AddSourceField::Scope => AddSourceField::Uri,
+            AddSourceField::Uri => AddSourceField::Submit,
+            AddSourceField::Alias => AddSourceField::Uri,
+            AddSourceField::Scope => AddSourceField::Alias,
             AddSourceField::Submit => AddSourceField::Scope,
         };
     }

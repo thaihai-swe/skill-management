@@ -14,6 +14,10 @@ use std::path::PathBuf;
     about = "Universal AI Agent Skill Manager — interactive TUI & CLI"
 )]
 pub struct Cli {
+    /// Enable file-based diagnostic logging (~/.cache/asm/asm.log)
+    #[arg(long, global = true)]
+    pub verbose: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -30,6 +34,16 @@ pub enum Commands {
     Search(SearchArgs),
     Info(InfoArgs),
     Doctor(DoctorArgs),
+    /// Scaffold a new SKILL.md package
+    New(NewArgs),
+    /// Validate SKILL.md frontmatter and estimate token budget
+    Lint(LintArgs),
+    /// Inspect or re-sync drifted Copy-mode deployments
+    Diff(DiffArgs),
+    /// Adopt unmanaged skills on disk into a managed local source
+    Adopt(AdoptArgs),
+    /// Manage reusable skill bundles / profiles
+    Profile(ProfileArgs),
 }
 
 #[derive(Args, Debug)]
@@ -89,6 +103,8 @@ pub struct InstallArgs {
     pub backup_overwrite: bool,
     #[arg(long)]
     pub skip_existing: bool,
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug)]
@@ -100,6 +116,8 @@ pub struct RemoveArgs {
     pub project: Option<PathBuf>,
     #[arg(long = "agent")]
     pub agents: Vec<String>,
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug)]
@@ -118,6 +136,8 @@ pub struct MigrateArgs {
     pub from: String,
     #[arg(long)]
     pub to: String,
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug)]
@@ -126,6 +146,8 @@ pub struct ListArgs {
     pub global: bool,
     #[arg(long)]
     pub all: bool,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -133,6 +155,8 @@ pub struct SearchArgs {
     pub query: String,
     #[arg(long)]
     pub source: Option<String>,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -144,6 +168,62 @@ pub struct InfoArgs {
 pub struct DoctorArgs {
     #[arg(long)]
     pub heal: bool,
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct NewArgs {
+    pub name: String,
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct LintArgs {
+    /// Skill name or directory path containing SKILL.md
+    pub target: String,
+}
+
+#[derive(Args, Debug)]
+pub struct DiffArgs {
+    pub skill: Option<String>,
+    /// Re-copy drifted deployments from upstream sources
+    #[arg(long)]
+    pub sync: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct AdoptArgs {
+    /// Target local source directory (defaults to ~/.config/asm/adopted-skills)
+    #[arg(long)]
+    pub source_dir: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct ProfileArgs {
+    #[command(subcommand)]
+    pub action: ProfileCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProfileCommand {
+    List,
+    Save {
+        name: String,
+        #[arg(required = true)]
+        skills: Vec<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    Apply {
+        name: String,
+        #[arg(long)]
+        global: bool,
+    },
+    Remove { name: String },
 }
 
 pub fn dispatch(cli: Cli, paths: &AppPaths) -> Result<()> {
@@ -162,5 +242,10 @@ pub fn dispatch(cli: Cli, paths: &AppPaths) -> Result<()> {
         Commands::Search(args) => manage::handle_search(args, paths),
         Commands::Info(args) => manage::handle_info(args, paths),
         Commands::Doctor(args) => manage::handle_doctor(args, paths),
+        Commands::New(args) => manage::handle_new(args, paths),
+        Commands::Lint(args) => manage::handle_lint(args, paths),
+        Commands::Diff(args) => manage::handle_diff(args, paths),
+        Commands::Adopt(args) => manage::handle_adopt(args, paths),
+        Commands::Profile(args) => manage::handle_profile(args, paths),
     }
 }
